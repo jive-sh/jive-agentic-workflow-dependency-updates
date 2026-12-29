@@ -1,0 +1,61 @@
+{
+  "$schema": "./package.schema.json",
+  "name": "jive-agentic-workflow-dependency-updates",
+  "description": "Dependency updates workflow: evaluates Renovate pull requests against invariants, runs CI, migrates consumers within an explicit task-level retry budget, merges under repository policy, verifies releases, and tracks downstream adoption.",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "jive:cicd:get-config": "jive-agentic-workflow cicd get-config",
+    "jive:cicd:build": "jive-agentic-workflow cicd build",
+    "jive:cicd:audit": "jive-agentic-workflow cicd audit",
+    "jive:cicd:deploy:plan": "jive-agentic-workflow cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-agentic-workflow cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-agentic-workflow cicd deploy",
+    "compile": "jive-agentic-workflow compile"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "jive": {
+    "cicd": {
+      "deploy": {
+        "verb": "Publish Tag",
+        "branches": {
+          "main": [
+            "latest"
+          ]
+        },
+        "previews": false,
+        "sequentially": true
+      },
+      "runsOnPullRequests": true,
+      "runsOn": "ubuntu-latest",
+      "requiredSecrets": [
+        "NPM_TOKEN"
+      ]
+    },
+    "library": {
+      "daemons": [],
+      "copy": [
+        "README.md"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@jive-sh/workflow-platform": "^5.8.0",
+    "effect": "^4.1.7"
+  },
+  "dependencies": {
+    "jive-resource-provider-git-host": "0.4.0"
+  },
+  "devDependencies": {
+    "@jive-sh/workflow-platform": "5.8.0",
+    "@types/bun": "^1.4.5",
+    "convex": "^1.51.0",
+    "effect": "4.1.7",
+    "jive-abstract-agentic-workflow": "0.12.0",
+    "typescript": "^5.9.3"
+  }
+}

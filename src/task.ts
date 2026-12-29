@@ -1,0 +1,147 @@
+import { TaskSchema } from "@jive-sh/workflow-platform";
+import { Effect, Schema } from "effect";
+
+/** Default maximum number of automated migration + CI retry cycles before escalating to Alex. */
+export const DEFAULT_RETRY_BUDGET = 3;
+
+export const UpdateType = Schema.Literals(["major", "minor", "patch", "digest", "pin", "lockfileMaintenance"]);
+export type UpdateType = typeof UpdateType.Type;
+
+export const MergeMethod = Schema.Literals(["squash", "merge", "rebase"]);
+export type MergeMethod = typeof MergeMethod.Type;
+
+/** Default dependency manifest/lockfile basenames expected in an unmigrated Renovate PR. */
+export const DEFAULT_ALLOWED_DEPENDENCY_FILES: ReadonlyArray<string> = [
+  "package.json",
+  "bun.lock",
+  "bun.lockb",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "yarn.lock",
+  "npm-shrinkwrap.json",
+  "Cargo.toml",
+  "Cargo.lock",
+  "go.mod",
+  "go.sum",
+  "pyproject.toml",
+  "uv.lock",
+  "poetry.lock",
+  "Dockerfile",
+  ".nvmrc",
+  ".node-version",
+  ".tool-versions",
+];
+
+export const DEFAULT_ALLOWED_PR_AUTHORS: ReadonlyArray<string> = ["renovate[bot]", "renovate"];
+export const DEFAULT_ALLOWED_REGISTRIES: ReadonlyArray<string> = ["https://registry.npmjs.org"];
+export const DEFAULT_BLOCKED_LABELS: ReadonlyArray<string> = ["do-not-merge", "hold"];
+
+/**
+ * Repository-level invariant and merge policy applied to a dependency update PR.
+ * Note: major version bumps are intentionally allowed to flow into CI and `migrateConsumer` — automated major
+ * consumer migration is a primary purpose of this workflow.
+ */
+export const RepositoryPolicy = Schema.Struct({
+  mergeMethod: MergeMethod,
+  requireCleanChecks: Schema.Boolean,
+  allowPrerelease: Schema.Boolean,
+  blockedPackages: Schema.Array(Schema.NonEmptyString),
+  pinnedPackages: Schema.Array(Schema.NonEmptyString),
+  blockedLabels: Schema.Array(Schema.NonEmptyString),
+  allowedDependencyFiles: Schema.Array(Schema.NonEmptyString),
+  allowedPrAuthors: Schema.Array(Schema.NonEmptyString),
+  allowedRegistries: Schema.Array(Schema.NonEmptyString),
+  requiredChecks: Schema.Array(Schema.NonEmptyString),
+  publishToRegistry: Schema.Boolean,
+});
+export type RepositoryPolicy = typeof RepositoryPolicy.Type;
+
+export const DEFAULT_REPOSITORY_POLICY: RepositoryPolicy = {
+  mergeMethod: "squash",
+  requireCleanChecks: true,
+  allowPrerelease: false,
+  blockedPackages: [],
+  pinnedPackages: [],
+  blockedLabels: [...DEFAULT_BLOCKED_LABELS],
+  allowedDependencyFiles: [...DEFAULT_ALLOWED_DEPENDENCY_FILES],
+  allowedPrAuthors: [...DEFAULT_ALLOWED_PR_AUTHORS],
+  allowedRegistries: [...DEFAULT_ALLOWED_REGISTRIES],
+  requiredChecks: [],
+  publishToRegistry: false,
+};
+
+const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+
+/**
+ * One Renovate dependency update pull request tracked from evaluation through either escalation or release + downstream
+ * adoption. Retry tracking (`migrationAttempts`, `ciRuns`, `retryBudget`) lives explicitly on the task so the BPMN
+ * `Check retry budget` step and `Retry budget available?` decision own the retry loop without platform limits.
+ */
+export const dependencyUpdateTask = TaskSchema.makeWithFiles({
+  fields: Schema.Struct({
+    /** Repository slug (`owner/name`) where Renovate opened the PR. */
+    repository: Schema.NonEmptyString,
+    /** Pull request number on the git host. */
+    pullRequestNumber: PositiveInt,
+    /** Branch created by Renovate (and updated by consumer migrations). */
+    headBranch: Schema.NonEmptyString,
+    /** Full commit SHA at the PR head; updated whenever the migration agent commits. */
+    headCommit: Schema.NonEmptyString,
+    /** Target branch the PR merges into (for example, `main`). */
+    baseBranch: Schema.NonEmptyString,
+    /** Package name being updated (for example, `effect` or `@jive-sh/workflow-platform`). */
+    dependencyName: Schema.NonEmptyString,
+    /** Replacement package name when the PR attempts to swap or rename the dependency (flagged as suspicious if different). */
+    targetPackageName: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Current version or range before the update. */
+    fromVersion: Schema.NonEmptyString,
+    /** Proposed version or range opened by Renovate. */
+    toVersion: Schema.NonEmptyString,
+    /** Semantic category of the Renovate update (including `major`, which flows cleanly into CI + consumer migration). */
+    updateType: UpdateType,
+    /** Files touched by the Renovate PR prior to CI/migration; non-dependency files are flagged before CI runs. */
+    changedFiles: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** Git-host author login that opened the PR (checked against `policy.allowedPrAuthors` when present). */
+    prAuthor: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Labels attached to the pull request on the git host (checked against `policy.blockedLabels`). */
+    prLabels: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** Package registry URL the target version resolves from (checked against `policy.allowedRegistries` when present). */
+    sourceRegistry: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Suspicious signals detected at intake (for example, lockfile integrity mismatch or missing provenance). */
+    anomalies: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** Explicit count of consumer migration commits applied so far by `migrateConsumer`. */
+    migrationAttempts: NonNegativeInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
+    /** Explicit count of CI evaluations performed so far by `runCi`. */
+    ciRuns: NonNegativeInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
+    /** Explicit maximum number of migration + CI retry cycles allowed before escalating. */
+    retryBudget: NonNegativeInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_RETRY_BUDGET))),
+    /** Repository invariant and merge policy governing this PR. */
+    policy: RepositoryPolicy.pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_REPOSITORY_POLICY))),
+    /** Package name published to the package registry by this repository, when applicable. */
+    releasePackage: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Expected or verified release version published after merge, when applicable. */
+    releaseVersion: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Downstream repositories (`owner/name`) expected to adopt the released update. */
+    downstreamRepos: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** Invariant violations recorded by `evaluateDependencyChange`. */
+    invariantViolations: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** Summary of the most recent CI failure recorded by `runCi`. */
+    ciFailureSummary: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Reason recorded when routing to `explainAndEscalate`. */
+    escalationReason: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** External reference (for example, PR comment URL or ID) for the escalation posted for Alex. */
+    escalationReference: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Commit SHA produced when `mergeUnderPolicy` merges the PR. */
+    mergeCommit: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
+    /** Whether `verifyRelease` confirmed the published release (or marked non-publishing repo skipped). */
+    releaseVerified: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+    /** Downstream repositories confirmed to have adopted the update. */
+    adoptedDownstreamRepos: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  }),
+  files: ["evaluation.json", "ci-report.json", "migration.json", "escalation.json", "release.json", "adoption.json"],
+});
+
+export type DependencyUpdateFields = typeof dependencyUpdateTask.fields.Type;
+export type DependencyUpdateEncoded = typeof dependencyUpdateTask.fields.Encoded;

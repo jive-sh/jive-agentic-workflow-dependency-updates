@@ -1,0 +1,72 @@
+import { FileStore, machineCommand, type TaskFile, Workflow } from "@jive-sh/workflow-platform";
+import { Array as Arr, Effect, Formatter, Option, pipe, Schema, String as Str } from "effect";
+import manifest from "../../package.json";
+import { dependencyUpdates } from "../dependency-updates";
+
+/** Step builder typed by the workflow's task schema and declared model groups. */
+export const step = Workflow.stepsWithModelsOf(dependencyUpdates.task, dependencyUpdates.modelGroups);
+
+export const MACHINES_RESOURCE = "machines";
+
+export const EVALUATION_FILE = "evaluation.json";
+export const CI_REPORT_FILE = "ci-report.json";
+export const MIGRATION_FILE = "migration.json";
+export const ESCALATION_FILE = "escalation.json";
+export const RELEASE_FILE = "release.json";
+export const ADOPTION_FILE = "adoption.json";
+
+/** Machine specification for running CI verification on a dedicated Jive compute worker. */
+export const ciMachine = {
+  most: 1,
+  image: "oven/bun:1",
+  command: machineCommand([
+    `@jive-sh/workflow-platform@${manifest.devDependencies["@jive-sh/workflow-platform"]}`,
+    `convex@${manifest.devDependencies.convex.replace(/^\^/, "")}`,
+    `effect@${manifest.devDependencies.effect}`,
+    `jive-resource-provider-git-host@${manifest.dependencies["jive-resource-provider-git-host"]}`,
+    `${manifest.name}@${manifest.version}`,
+  ]),
+  cpus: 2,
+  memoryGib: 4,
+  timeoutSeconds: 900,
+  network: { kind: "internet" },
+  filesystems: [],
+} as const;
+
+/** Encodes a JSON value into UTF-8 bytes for `Workflow.withFiles`. */
+export const jsonFile = (name: string, value: unknown) => ({
+  name,
+  bytes: new TextEncoder().encode(`${Formatter.formatJson(value, { space: 2 })}\n`),
+});
+
+/** Reads an optional task file from `FileStore`, returning `Option.none()` when the task has no file with that name. */
+export const readOptionalTaskFile = function* (input: { readonly files: ReadonlyArray<TaskFile>; readonly name: string }) {
+  const maybeFile = Arr.findFirst(input.files, (file) => file.name === input.name);
+  if (Option.isNone(maybeFile)) return Option.none<string>();
+  const store = yield* FileStore.FileStore;
+  const bytes = yield* store.read(maybeFile.value);
+  return Option.some(new TextDecoder().decode(bytes));
+};
+
+/** Parses a `owner/name` repository slug into its two non-empty segments. */
+export const splitRepositorySlug = (slug: string): Option.Option<{ readonly organization: string; readonly repository: string }> => {
+  const parts = slug.split("/");
+  if (parts.length !== 2) return Option.none();
+  return Option.filter(
+    Option.all({ organization: Arr.get(parts, 0), repository: Arr.get(parts, 1) }),
+    ({ organization, repository }) => Str.isNonEmpty(organization) && Str.isNonEmpty(repository),
+  );
+};
+
+/** Extracts the first JSON object from model output (tolerating surrounding prose or markdown fences). */
+export const decodeJsonObjectFromText =
+  <A>({ schema, problem }: { readonly schema: Schema.Codec<A, string>; readonly problem: string }) =>
+  (text: string) =>
+    pipe(
+      Option.all({ start: Str.indexOf("{")(text), end: Str.lastIndexOf("}")(text) }),
+      Option.filter(({ start, end }) => end >= start),
+      Option.map(({ start, end }) => text.slice(start, end + 1)),
+      Effect.fromOption,
+      Effect.flatMap(Schema.decodeEffect(schema)),
+      Effect.mapError(() => problem),
+    );
