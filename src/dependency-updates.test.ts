@@ -17,6 +17,7 @@ import {
   checkRetryBudget,
   ciPolling,
   compareSemver,
+  DEFAULT_ALLOWED_PR_AUTHORS,
   DEFAULT_REPOSITORY_POLICY,
   DEFAULT_RETRY_BUDGET,
   dependencyUpdates,
@@ -383,6 +384,13 @@ describe("task schema defaults and pure domain logic", () => {
     expect(unexpectedAuthor.violatesInvariant).toBe(true);
     expect(Option.getOrThrow(Arr.head(unexpectedAuthor.violations))).toContain("unexpected PR author");
 
+    const jiveBotAuthor = evaluateInvariants(baseInput({ prAuthor: "jive-sh[bot]" }));
+    expect(jiveBotAuthor.violatesInvariant).toBe(false);
+
+    const untrustedAuthor = evaluateInvariants(baseInput({ prAuthor: "random-user" }));
+    expect(untrustedAuthor.violatesInvariant).toBe(true);
+    expect(Option.getOrThrow(Arr.head(untrustedAuthor.violations))).toContain('unexpected PR author "random-user"');
+
     const untrustedRegistry = evaluateInvariants(baseInput({ sourceRegistry: "https://untrusted.registry.example" }));
     expect(untrustedRegistry.violatesInvariant).toBe(true);
     expect(Option.getOrThrow(Arr.head(untrustedRegistry.violations))).toContain("untrusted package source registry");
@@ -417,6 +425,21 @@ describe("task schema defaults and pure domain logic", () => {
 
     const digestSameVersion = evaluateInvariants(baseInput({ fromVersion: "4.1.7", toVersion: "4.1.7", updateType: "digest" }));
     expect(digestSameVersion.violatesInvariant).toBe(false);
+  });
+
+  test("trusts jive-sh[bot] alongside renovate[bot] and renovate as default PR authors while rejecting untrusted authors", () => {
+    expect(DEFAULT_ALLOWED_PR_AUTHORS).toEqual(["renovate[bot]", "renovate", "jive-sh[bot]"]);
+    expect(DEFAULT_REPOSITORY_POLICY.allowedPrAuthors).toEqual(["renovate[bot]", "renovate", "jive-sh[bot]"]);
+
+    for (const trustedAuthor of ["renovate[bot]", "renovate", "jive-sh[bot]"]) {
+      const evaluation = evaluateInvariants(baseInput({ prAuthor: trustedAuthor }));
+      expect(evaluation.violatesInvariant).toBe(false);
+      expect(evaluation.violations).toEqual([]);
+    }
+
+    const untrustedEvaluation = evaluateInvariants(baseInput({ prAuthor: "random-user" }));
+    expect(untrustedEvaluation.violatesInvariant).toBe(true);
+    expect(untrustedEvaluation.violations).toEqual(['unexpected PR author "random-user" (allowed: renovate[bot], renovate, jive-sh[bot])']);
   });
 
   test("evaluates explicit retry budget from task fields", () => {

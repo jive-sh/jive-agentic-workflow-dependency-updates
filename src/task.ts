@@ -33,7 +33,8 @@ export const DEFAULT_ALLOWED_DEPENDENCY_FILES: ReadonlyArray<string> = [
   ".tool-versions",
 ];
 
-export const DEFAULT_ALLOWED_PR_AUTHORS: ReadonlyArray<string> = ["renovate[bot]", "renovate"];
+/** Default git-host PR author logins trusted for Renovate updates (hosted Renovate and self-hosted Renovate via the `jive.sh` GitHub App). */
+export const DEFAULT_ALLOWED_PR_AUTHORS: ReadonlyArray<string> = ["renovate[bot]", "renovate", "jive-sh[bot]"];
 export const DEFAULT_ALLOWED_REGISTRIES: ReadonlyArray<string> = ["https://registry.npmjs.org"];
 export const DEFAULT_BLOCKED_LABELS: ReadonlyArray<string> = ["do-not-merge", "hold"];
 

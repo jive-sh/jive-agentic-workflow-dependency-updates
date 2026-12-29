@@ -5,7 +5,7 @@ Jive agentic workflow package implementing automated Renovate dependency update 
 ## Workflow Graph (`workflows/dependency-updates.bpmn`)
 
 1. **Trigger**: `Renovate opens PR` (`task` event on `repository`: `pull_request.opened`, `pull_request.synchronize`)
-2. **Evaluate dependency change** (`code`): checks for genuinely suspicious / off / policy-violating signals (unexpected non-dependency files touched in a Renovate PR, blocked/quarantined or pinned packages, package rename or untrusted registry source mismatch, unexpected PR author, unexpected downgrade, disallowed prerelease, or flagged intake anomalies). Major version bumps are intentionally allowed to flow into CI and `migrateConsumer`.
+2. **Evaluate dependency change** (`code`): checks for genuinely suspicious / off / policy-violating signals (unexpected non-dependency files touched in a Renovate PR, blocked/quarantined or pinned packages, package rename or untrusted registry source mismatch, unexpected PR author — default allowed authors: `renovate[bot]`, `renovate`, `jive-sh[bot]`, unexpected downgrade, disallowed prerelease, or flagged intake anomalies). Major version bumps are intentionally allowed to flow into CI and `migrateConsumer`.
    - **Violates invariant? -> Yes** -> **Explain and escalate to Alex** -> `escalated`
    - **Violates invariant? -> No** -> **Run CI**
 3. **Run CI** (`code` on `machines` compute worker): polls `repositories.checkRuns` on a bounded schedule until newly pushed or in-progress checks settle, increments explicit `ciRuns`, and routes `passed` or `failed`.
