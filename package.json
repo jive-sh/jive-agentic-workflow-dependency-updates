@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "name": "jive-agentic-workflow-dependency-updates",
   "description": "Dependency updates workflow: evaluates Renovate pull requests against invariants, runs CI, migrates consumers within an explicit task-level retry budget, merges under repository policy, verifies releases, and tracks downstream adoption.",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "license": "MIT",
   "type": "module",
   "scripts": {
