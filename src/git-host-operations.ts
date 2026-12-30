@@ -44,7 +44,7 @@ export type ListPullRequestsAnswer = typeof ListPullRequestsAnswer.Type;
 
 /**
  * Typed git-host operations built directly on `gitHostClient` and `gitHostPullRequestClient` from
- * `jive-resource-provider-git-host@0.4.0`.
+ * `jive-resource-provider-git-host@0.6.0`.
  */
 export const makeGitHostOperations = (resources: Resources.IResources) => {
   const repository = gitHostClient(resources, REPOSITORY_RESOURCE);

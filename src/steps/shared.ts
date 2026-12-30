@@ -20,7 +20,7 @@ export const ciMachine = {
   most: 1,
   image: "oven/bun:1",
   command: machineCommand([
-    "@jive-sh/workflow-platform@5.8.0",
+    "@jive-sh/workflow-platform@6.1.0",
     "convex@1.51.0",
     "effect@4.1.7",
     `jive-resource-provider-git-host@${manifest.dependencies["jive-resource-provider-git-host"]}`,

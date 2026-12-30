@@ -13,6 +13,20 @@ export {
   type DependencyUpdateFields,
 } from "./task";
 export { dependencyUpdates, modelGroups, resources } from "./dependency-updates";
+export {
+  DEFAULT_DEPENDENCY_BRANCH_PREFIXES,
+  DEFAULT_PULL_REQUEST_EVENT_MAPPER_CONFIG,
+  DEPENDENCY_UPDATES_EVENT_TYPES,
+  DEPENDENCY_UPDATES_PROVIDER,
+  DEPENDENCY_UPDATES_RESOURCE_TYPE,
+  DEPENDENCY_UPDATES_START_EVENT_ID,
+  makePullRequestEventMapper,
+  mapPullRequestEvent,
+  parsePullRequestDependencyMetadata,
+  withDependencyUpdatesEventMapper,
+  type ParsedDependencyUpdateMetadata,
+  type PullRequestEventMapperConfig,
+} from "./event-mapper";
 export { compareSemver, evaluateInvariants, isAllowedDependencyFile, parseSemver, type InvariantEvaluation, type ParsedSemver } from "./invariants";
 export { evaluateRetryBudget, type RetryBudgetDecision, type RetryBudgetEvaluation } from "./retry-budget";
 export { evaluateDependencyChange } from "./steps/evaluate-dependency-change";
