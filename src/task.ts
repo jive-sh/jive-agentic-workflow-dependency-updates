@@ -76,6 +76,35 @@ const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const PositiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 
 /**
+ * What `verifyRelease` found out about the release:
+ * - `notChecked`: the step hasn't run.
+ * - `proven`: the exact version is published by the repository's validated publisher.
+ * - `unknown`: nothing proves the release; today the package registry reports no versions, so every release ends here.
+ * - `nothingToRelease`: the repository publishes no package (`policy.publishToRegistry` is false).
+ */
+export const ReleaseCheck = Schema.Literals(["notChecked", "proven", "unknown", "nothingToRelease"]);
+export type ReleaseCheck = typeof ReleaseCheck.Type;
+
+/**
+ * What `trackDownstreamAdoption` found out about the consumers:
+ * - `notChecked`: the step hasn't run.
+ * - `proven`: every listed consumer is proven to use the release, or the list is empty.
+ * - `pending`: some consumers have an open update pull request for exactly this package and none is unknown.
+ * - `unknown`: no list of consumers was given, or some consumer can't be reached or shows no evidence either way.
+ */
+export const AdoptionCheck = Schema.Literals(["notChecked", "proven", "pending", "unknown"]);
+export type AdoptionCheck = typeof AdoptionCheck.Type;
+
+const PositiveNumber = Schema.Finite.check(Schema.isGreaterThan(0));
+
+/** How often pending consumers are checked again, and after how long the wait ends with them still pending. */
+export const AdoptionWait = Schema.Struct({ checkEveryHours: PositiveNumber, giveUpAfterDays: PositiveNumber });
+export type AdoptionWait = typeof AdoptionWait.Type;
+
+/** Check every 6 hours, for at most 7 days. An organization sets its own through the event mapper's `adoptionWait`. */
+export const DEFAULT_ADOPTION_WAIT: AdoptionWait = { checkEveryHours: 6, giveUpAfterDays: 7 };
+
+/**
  * One Renovate dependency update pull request tracked from evaluation through either escalation or release + downstream
  * adoption. Retry tracking (`migrationAttempts`, `ciRuns`, `retryBudget`) lives explicitly on the task so the BPMN
  * `Check retry budget` step and `Retry budget available?` decision own the retry loop without platform limits.
@@ -124,8 +153,13 @@ export const dependencyUpdateTask = TaskSchema.makeWithFiles({
     releasePackage: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
     /** Expected or verified release version published after merge, when applicable. */
     releaseVersion: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
-    /** Downstream repositories (`owner/name`) expected to adopt the released update. */
-    downstreamRepos: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /**
+     * Downstream repositories (`owner/name`) expected to adopt the released update. Absent means nobody gave the list, so
+     * adoption can't be known; an empty list says the release has no consumers.
+     */
+    downstreamRepos: Schema.OptionFromOptionalKey(Schema.Array(Schema.NonEmptyString)),
+    /** How often `trackDownstreamAdoption` checks pending consumers again, and for how long at most. */
+    adoptionWait: AdoptionWait.pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_ADOPTION_WAIT))),
     /** Invariant violations recorded by `evaluateDependencyChange`. */
     invariantViolations: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
     /** Summary of the most recent CI failure recorded by `runCi`. */
@@ -136,10 +170,20 @@ export const dependencyUpdateTask = TaskSchema.makeWithFiles({
     escalationReference: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
     /** Commit SHA produced when `mergeUnderPolicy` merges the PR. */
     mergeCommit: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
-    /** Whether `verifyRelease` confirmed the published release (or marked non-publishing repo skipped). */
-    releaseVerified: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
-    /** Downstream repositories confirmed to have adopted the update. */
+    /** What `verifyRelease` found out about the release (`ReleaseCheck`). */
+    releaseCheck: ReleaseCheck.pipe(Schema.withDecodingDefaultKey(Effect.succeed("notChecked" as const))),
+    /** What `trackDownstreamAdoption` found out about the consumers (`AdoptionCheck`). */
+    adoptionCheck: AdoptionCheck.pipe(Schema.withDecodingDefaultKey(Effect.succeed("notChecked" as const))),
+    /** Downstream repositories proven to have adopted the update. */
     adoptedDownstreamRepos: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** Downstream repositories with an open pull request updating exactly this package: not yet adopted. */
+    pendingDownstreamRepos: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** Downstream repositories whose adoption can't be known: unreachable, or with no evidence either way. */
+    unknownDownstreamRepos: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** When `trackDownstreamAdoption` first checked the consumers, in unix milliseconds: the start of its wait. */
+    adoptionFirstCheckedAt: Schema.OptionFromOptionalKey(NonNegativeInt),
+    /** When `trackDownstreamAdoption` last checked the consumers, in unix milliseconds. */
+    adoptionLastCheckedAt: Schema.OptionFromOptionalKey(NonNegativeInt),
   }),
   files: ["evaluation.json", "ci-report.json", "migration.json", "escalation.json", "release.json", "adoption.json"],
 });

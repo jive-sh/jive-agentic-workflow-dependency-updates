@@ -1,6 +1,6 @@
 # jive-agentic-workflow-dependency-updates
 
-Jive agentic workflow package implementing automated Renovate dependency update handling on `jive-abstract-agentic-workflow@0.15.0`, `jive-resource-provider-git-host@0.6.0`, and `@jive-sh/workflow-platform@7.1.0` (peer `^7.1.0`).
+Jive agentic workflow package implementing automated Renovate dependency update handling on `jive-abstract-agentic-workflow@0.15.0`, `jive-resource-provider-git-host@0.6.0`, and `@jive-sh/workflow-platform@8.6.0` (peer `^7.3.0 || ^8.6.0`). CI runs the whole suite on 8.6.0 and on 7.3.0; nothing in the workflow had to change to move from 7.1.0, since no interface it uses changed between those versions.
 
 ## Workflow Graph (`workflows/dependency-updates.bpmn`)
 
@@ -9,12 +9,55 @@ Jive agentic workflow package implementing automated Renovate dependency update 
    - **Violates invariant? -> Yes** -> **Explain and escalate to Alex** -> `escalated`
    - **Violates invariant? -> No** -> **Run CI**
 3. **Run CI** (`code` on `machines` compute worker): polls `repositories.checkRuns` on a bounded schedule until newly pushed or in-progress checks settle, increments explicit `ciRuns`, and routes `passed` or `failed`.
-   - **Passed? -> Yes** -> **Merge under repository policy** -> **Verify release** -> **Track downstream adoption** -> `adopted`
+   - **Passed? -> Yes** -> **Merge under repository policy** -> **Verify release** -> **Track downstream adoption**, each ending only where it has proof ([Release and adoption](#release-and-adoption))
    - **Passed? -> No** -> **Agent migrates consumer**
 4. **Agent migrates consumer** (`agent`, model group `migrating`): when `migrationAttempts < retryBudget`, downloads the repository's tree at the exact `headCommit` CI failed on, runs the consumer migration agent on it, and commits its fixes via `repositories.commitSource`, updating `headCommit` and incrementing `migrationAttempts` ([The consumer's source](#the-consumers-source)).
 5. **Check retry budget** (`code`): explicit BPMN step/decision (`Retry budget available?`) reading task fields `migrationAttempts`, `ciRuns`, and `retryBudget` — **no platform `maybeLimit` on lines and no `maybeRetries` on steps**.
    - **Yes** -> loops back to **Run CI**
    - **No** -> **Explain and escalate to Alex** -> `escalated`
+
+## Release and adoption
+
+After the merge, the workflow says only what it can prove. Each check keeps three answers apart: proven, not yet, and
+can't be known. It records which one in its task fields, its note and the task's end state, each in plain words on the
+workflow's page.
+
+**Until the package registry can show which versions are published, every release of a publishing repository ends
+"Release unknown". This is on purpose.** The registry (`packages.get`, `jive-resource-provider-package-registry@0.3.0`)
+reports a package's trusted publishers but none of its versions. A validated publisher shows who may publish, not
+that the new version is out, so it never counts as a verified release.
+
+**Verify release** ends in one of these ways:
+
+| End of the step | When | Task ends | `releaseCheck` |
+| --- | --- | --- | --- |
+| `nothingToRelease` | `policy.publishToRegistry` is false: the repository publishes nothing | "Nothing to release" | `nothingToRelease` |
+| `unknown` | The package is the one asked for and has a validated publisher in this repository, but nothing proves the version is out | "Release unknown" | `unknown` |
+| `verified` | The exact version is proven published. Nothing reaches it yet: the line is there for the proof still to be decided | goes on to **Track downstream adoption** | `proven` |
+| `refused` | The registry refused, holds no such package, answered for another package, or has no validated publisher for this repository | "Escalated" | unchanged |
+
+**Track downstream adoption** reads each repository in `downstreamRepos` through `pullRequests.list`. A pull request
+counts only when its title names exactly this package, read by the parser intake uses: an update of
+`@scope/name-tools` is not an update of `@scope/name`. An open one means not yet. A merged one shows no version on
+the consumer's default branch, so it proves nothing, and one closed without a merge is no evidence at all.
+
+| End of the step | When | Task ends | `adoptionCheck` |
+| --- | --- | --- | --- |
+| `adopted` | Every listed consumer is proven to use the release, or the list is empty. No consumer can be proven yet, so only an empty list ends here | "Adopted" | `proven` |
+| `pending` | Some consumers have an open update and none is unknown | back into the same step, after the wait | `pending` |
+| `stillPending` | The same, once the wait is over | "Adoption pending" | `pending` |
+| `unknown` | No list of consumers was given (a missing list is not an empty one), or a consumer can't be reached or shows no evidence | "Adoption unknown" | `unknown` |
+| `refused` | The git host refused the call | "Escalated" | unchanged |
+
+`adoptedDownstreamRepos`, `pendingDownstreamRepos` and `unknownDownstreamRepos` list the consumers in each case.
+
+**The wait.** Consumers still updating are checked again every `adoptionWait.checkEveryHours` (6 by default), for at
+most `adoptionWait.giveUpAfterDays` (7 by default) from the first check. An organization sets its own in the event
+mapper's config (`makePullRequestEventMapper({ ...DEFAULT_PULL_REQUEST_EVENT_MAPPER_CONFIG, adoptionWait })`).
+Between checks, a run that comes too soon fails as `OutsideServiceUnavailable` from "downstream repositories", with
+`retryAt` set to when the next check is due. That uses no try, and the task waits in its queue until then. The task
+keeps `adoptionFirstCheckedAt` and `adoptionLastCheckedAt`, so the wait's end is counted in task data, with no
+platform line limit or step retries.
 
 ## Declared Resources & Connector Dependencies
 

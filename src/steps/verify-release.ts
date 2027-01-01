@@ -6,18 +6,24 @@ import type { DependencyUpdateFields } from "../task";
 import { jsonFile, RELEASE_FILE, splitRepositorySlug, step } from "./shared";
 
 /**
- * Step 7 — Verify release: for repositories that publish to the package registry (`policy.publishToRegistry`), verifies
- * the package record and validated trusted publisher via `package-registry` (`packages.get`). For non-publishing
- * repositories, records a skipped verification report and advances cleanly.
+ * Step 7 — Verify release: says what is known about the release the merge made, and never more.
+ * - `nothingToRelease`: the repository publishes no package (`policy.publishToRegistry` is false).
+ * - `unknown`: the package is the one asked for and has a validated trusted publisher in this repository, but the package
+ *   registry (`packages.get`) reports no versions, so nothing shows that the new version is out. Every publishing
+ *   repository ends here until the registry can show versions, on purpose.
+ * - `verified`: the exact version is proven published. No answer the registry gives today can prove it, so the step
+ *   never ends here yet; the line exists for the proof to come.
+ * - `refused`: the registry refused, holds no such package, answers for another package, or has no validated publisher
+ *   for this repository.
  */
 export const verifyRelease = step.code({
   ...Workflow.STEP_DEFAULTS,
   maybeActivity: Option.some({
     ...Workflow.ACTIVITY_DEFAULTS,
     title: "Verify release",
-    description: "Confirm that the merged repository release is published and backed by a validated package-registry publisher.",
+    description: "Say what is known about the merged repository's release: proven, unknown, or nothing to release.",
   }),
-  endStates: ["verified", "refused"],
+  endStates: ["verified", "nothingToRelease", "unknown", "refused"],
   access: {
     ...Workflow.NO_ACCESS,
     resources: [PACKAGE_REGISTRY_RESOURCE],
@@ -34,16 +40,12 @@ export const verifyRelease = step.code({
 /** What `verifyRelease` does; anything but an outage that stops it ends it as `refused` (`endingUnlessOutage`). */
 const verifyReleaseRun = function* ({ fields }: StepInput<DependencyUpdateFields>) {
   if (!fields.policy.publishToRegistry) {
-    const report = {
-      status: "skipped",
-      repository: fields.repository,
-      reason: "policy.publishToRegistry is false; no package registry release to verify",
-    };
+    const reason = `${fields.repository} publishes no package, so the merge made no release to check.`;
     return pipe(
-      Workflow.outcome("verified"),
-      Workflow.withFields({ releaseVerified: true }),
-      Workflow.withFiles([jsonFile(RELEASE_FILE, report)]),
-      Workflow.withNote(`release verification skipped for non-publishing repository ${fields.repository}`),
+      Workflow.outcome("nothingToRelease"),
+      Workflow.withFields({ releaseCheck: "nothingToRelease" as const }),
+      Workflow.withFiles([jsonFile(RELEASE_FILE, { status: "nothingToRelease", repository: fields.repository, reason })]),
+      Workflow.withNote(`Nothing to release: ${reason}`),
     );
   }
 
@@ -66,35 +68,40 @@ const verifyReleaseRun = function* ({ fields }: StepInput<DependencyUpdateFields
   if (answer.status === "missing") {
     return yield* Effect.fail(new Error(`package ${packageName} was not found on package-registry`));
   }
+  if (answer.resource.id !== packageName || answer.resource.name !== packageName) {
+    return yield* Effect.fail(new Error(`the package registry answered for a different package (${answer.resource.name}) when asked for ${packageName}`));
+  }
 
-  const maybeMatchingPublisher = Option.fromUndefinedOr(
-    answer.resource.publishers.find(
-      (publisher) =>
-        publisher.repository.owner.toLowerCase() === repoParts.organization.toLowerCase() &&
-        publisher.repository.name.toLowerCase() === repoParts.repository.toLowerCase() &&
-        publisher.status === "validated",
-    ),
+  const validatedPublishers = answer.resource.publishers.filter((publisher) => publisher.status === "validated");
+  const hasPublisherInRepository = validatedPublishers.some(
+    (publisher) =>
+      publisher.repository.owner.toLowerCase() === repoParts.organization.toLowerCase() &&
+      publisher.repository.name.toLowerCase() === repoParts.repository.toLowerCase(),
   );
-
-  if (Option.isNone(maybeMatchingPublisher)) {
+  if (!hasPublisherInRepository) {
     return yield* Effect.fail(new Error(`package ${packageName} has no validated trusted publisher for ${fields.repository}`));
   }
 
-  const versionLabel = Option.getOrElse(fields.releaseVersion, () => "latest");
+  const version = Option.match(fields.releaseVersion, {
+    onNone: () => "the new version",
+    onSome: (releaseVersion) => `version ${releaseVersion}`,
+  });
+  const reason = `${packageName} is published from ${fields.repository} by a validated trusted publisher, but the package registry doesn't report which versions are published, so nothing shows that ${version} is out.`;
   const report = {
-    status: "verified",
+    status: "unknown",
     repository: fields.repository,
-    packageName: answer.resource.name,
+    packageName,
     access: answer.resource.access,
-    releaseVersion: versionLabel,
-    mergeCommit: Option.getOrElse(fields.mergeCommit, () => "unknown"),
-    validatedPublishers: answer.resource.publishers.filter((publisher) => publisher.status === "validated").length,
+    ...Option.match(fields.releaseVersion, { onNone: () => ({}), onSome: (releaseVersion) => ({ releaseVersion }) }),
+    ...Option.match(fields.mergeCommit, { onNone: () => ({}), onSome: (mergeCommit) => ({ mergeCommit }) }),
+    validatedPublishers: validatedPublishers.length,
+    reason,
   };
 
   return pipe(
-    Workflow.outcome("verified"),
-    Workflow.withFields({ releaseVerified: true }),
+    Workflow.outcome("unknown"),
+    Workflow.withFields({ releaseCheck: "unknown" as const }),
     Workflow.withFiles([jsonFile(RELEASE_FILE, report)]),
-    Workflow.withNote(`verified release for ${answer.resource.name}@${versionLabel} (${fields.repository})`),
+    Workflow.withNote(`Release unknown: ${reason}`),
   );
 };

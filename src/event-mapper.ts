@@ -2,7 +2,15 @@ import { type ResourceEventEnvelope, type ResourceEventMapper, withEventMapper, 
 import { Array as Arr, Option, Schema } from "effect";
 import { gitHost, type PullRequestEventPayload } from "jive-resource-provider-git-host";
 import { parseSemver } from "./invariants";
-import { DEFAULT_REPOSITORY_POLICY, DEFAULT_RETRY_BUDGET, dependencyUpdateTask, type RepositoryPolicy, type UpdateType } from "./task";
+import {
+  type AdoptionWait,
+  DEFAULT_ADOPTION_WAIT,
+  DEFAULT_REPOSITORY_POLICY,
+  DEFAULT_RETRY_BUDGET,
+  dependencyUpdateTask,
+  type RepositoryPolicy,
+  type UpdateType,
+} from "./task";
 
 /** Compiled start event ID corresponding to the BPMN `renovateOpensPr` task start event. */
 export const DEPENDENCY_UPDATES_START_EVENT_ID = "task" as const;
@@ -38,6 +46,8 @@ export interface PullRequestEventMapperConfig {
   readonly filterByAllowedAuthors: boolean;
   /** Maximum number of automated consumer migration + CI retry cycles allowed per task. */
   readonly retryBudget: number;
+  /** How often pending consumers are checked again after a release, and for how long at most (default: every 6 hours, for 7 days). */
+  readonly adoptionWait: AdoptionWait;
 }
 
 export const DEFAULT_PULL_REQUEST_EVENT_MAPPER_CONFIG: PullRequestEventMapperConfig = {
@@ -45,6 +55,7 @@ export const DEFAULT_PULL_REQUEST_EVENT_MAPPER_CONFIG: PullRequestEventMapperCon
   branchPrefixes: DEFAULT_DEPENDENCY_BRANCH_PREFIXES,
   filterByAllowedAuthors: true,
   retryBudget: DEFAULT_RETRY_BUDGET,
+  adoptionWait: DEFAULT_ADOPTION_WAIT,
 };
 
 /** Dependency update metadata extracted from a pull request's title, head branch, and labels. */
@@ -290,6 +301,7 @@ export const makePullRequestEventMapper =
       prLabels,
       policy: config.policy,
       retryBudget: Math.max(0, Math.trunc(config.retryBudget)),
+      adoptionWait: config.adoptionWait,
     };
 
     return Option.isSome(decodeTaskFields(rawFields)) ? Option.some(rawFields) : Option.none();

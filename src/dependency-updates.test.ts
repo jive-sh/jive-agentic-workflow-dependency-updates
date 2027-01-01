@@ -21,6 +21,7 @@ import {
   workOnce,
 } from "@jive-sh/workflow-platform/worker/index.ts";
 import { Array as Arr, Cause, Effect, Exit, Option, pipe, Schema } from "effect";
+import { TestClock } from "effect/testing";
 import { FetchHttpClient } from "effect/http";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -30,11 +31,13 @@ import {
   checkRetryBudget,
   ciPolling,
   compareSemver,
+  DEFAULT_ADOPTION_WAIT,
   DEFAULT_ALLOWED_PR_AUTHORS,
   DEFAULT_REPOSITORY_POLICY,
   DEFAULT_RETRY_BUDGET,
   dependencyUpdates,
   dependencyUpdateTask,
+  DOWNSTREAM_REPOSITORIES_SERVICE,
   evaluateDependencyChange,
   evaluateInvariants,
   evaluateRetryBudget,
@@ -462,7 +465,7 @@ describe("compiled dependencyUpdates BPMN graph", () => {
     expect(graph.name).toBe("dependencyUpdates");
     expect(Option.fromUndefinedOr(graph.title)).toEqual(Option.some("Dependency updates"));
     expect(problemsOf(graph)).toEqual([]);
-    expect(graph.endStates).toEqual(["adopted", "escalated"]);
+    expect(graph.endStates).toEqual(["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated"]);
     expect(graph.budgets).toEqual({ agents: 1, cpu: 1 });
     expect(graph.events).toEqual([
       {
@@ -500,9 +503,14 @@ describe("compiled dependencyUpdates BPMN graph", () => {
       { id: "step.mergeUnderPolicy.conflict>step.explainAndEscalate", guard: Option.some("Merge conflict or head moved") },
       { id: "step.mergeUnderPolicy.notMergeable>step.explainAndEscalate", guard: Option.some("Not mergeable under policy") },
       { id: "step.mergeUnderPolicy.refused>step.explainAndEscalate", guard: Option.some("Refused") },
-      { id: "step.verifyRelease.verified>step.trackDownstreamAdoption", guard: Option.some("Release verified") },
+      { id: "step.verifyRelease.verified>step.trackDownstreamAdoption", guard: Option.some("Release proven") },
+      { id: "step.verifyRelease.nothingToRelease>end.nothingToRelease", guard: Option.some("Nothing to release") },
+      { id: "step.verifyRelease.unknown>end.releaseUnknown", guard: Option.some("Release can't be proven") },
       { id: "step.verifyRelease.refused>step.explainAndEscalate", guard: Option.some("Refused") },
-      { id: "step.trackDownstreamAdoption.adopted>end.adopted", guard: Option.some("Downstream adoption tracked") },
+      { id: "step.trackDownstreamAdoption.adopted>end.adopted", guard: Option.some("Adoption proven") },
+      { id: "step.trackDownstreamAdoption.pending>step.trackDownstreamAdoption", guard: Option.some("Consumers still updating: check again later") },
+      { id: "step.trackDownstreamAdoption.stillPending>end.adoptionPending", guard: Option.some("Still updating when the wait ended") },
+      { id: "step.trackDownstreamAdoption.unknown>end.adoptionUnknown", guard: Option.some("Adoption can't be known") },
       { id: "step.trackDownstreamAdoption.refused>step.explainAndEscalate", guard: Option.some("Refused") },
     ]);
 
@@ -544,7 +552,7 @@ describe("compiled dependencyUpdates BPMN graph", () => {
   });
 
   test("exports all steps and workflow settings cleanly", () => {
-    expect(dependencyUpdates.endStates).toEqual(["adopted", "escalated"]);
+    expect(dependencyUpdates.endStates).toEqual(["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated"]);
     expect(evaluateDependencyChange.kind).toBe("code");
     expect(runCi.kind).toBe("code");
     expect(migrateConsumer.kind).toBe("agent");
@@ -564,9 +572,17 @@ describe("task schema defaults and pure domain logic", () => {
     expect(decoded.retryBudget).toBe(DEFAULT_RETRY_BUDGET);
     expect(decoded.policy).toEqual(DEFAULT_REPOSITORY_POLICY);
     expect(decoded.invariantViolations).toEqual([]);
-    expect(decoded.downstreamRepos).toEqual([]);
+    // No list of consumers is not an empty list: it stays absent, so adoption can't be known.
+    expect(decoded.downstreamRepos).toEqual(Option.none());
+    expect(baseInput({ downstreamRepos: [] }).downstreamRepos).toEqual(Option.some([]));
     expect(decoded.adoptedDownstreamRepos).toEqual([]);
-    expect(decoded.releaseVerified).toBe(false);
+    expect(decoded.pendingDownstreamRepos).toEqual([]);
+    expect(decoded.unknownDownstreamRepos).toEqual([]);
+    expect(decoded.releaseCheck).toBe("notChecked");
+    expect(decoded.adoptionCheck).toBe("notChecked");
+    expect(decoded.adoptionWait).toEqual(DEFAULT_ADOPTION_WAIT);
+    expect(DEFAULT_ADOPTION_WAIT).toEqual({ checkEveryHours: 6, giveUpAfterDays: 7 });
+    expect(Option.isNone(decoded.adoptionLastCheckedAt)).toBe(true);
     expect(Option.isNone(decoded.releasePackage)).toBe(true);
     expect(Option.isNone(decoded.mergeCommit)).toBe(true);
   });
@@ -766,6 +782,12 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
         .join(",")}]}`,
     );
 
+  /** The JSON of the task file named `name` that a simulated run left. */
+  const taskFileOf = (result: { readonly files: ReadonlyArray<TaskFile>; readonly fileMap: ReadonlyMap<string, Uint8Array> }, name: string) => {
+    const file = Option.getOrThrow(Arr.findFirst(result.files, (each) => each.name === name));
+    return decodeJson(new TextDecoder().decode(Option.getOrThrow(Option.fromUndefinedOr(result.fileMap.get(file.ref)))));
+  };
+
   test("Path A: suspicious Renovate PR (live files + blocked label) routes straight to explainAndEscalate and ends escalated", async () => {
     const head = "1111111111111111111111111111111111111111";
     const result = await simulateWorkflow({
@@ -798,7 +820,7 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
     expect(result.agentPrompts).toHaveLength(0);
   });
 
-  test("Path B: clean CI merges under policy, verifies published release, and tracks downstream adoption", async () => {
+  test("Path B: clean CI merges under policy, and a release nothing proves ends release unknown without claiming adoption", async () => {
     const head = "1111111111111111111111111111111111111111";
     const result = await simulateWorkflow({
       initialFields: baseInput({
@@ -843,46 +865,31 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
             },
           };
         }
-        if (call.module === "pullRequests" && call.function === "list") {
-          if (call.args["repository"] === "app-a") {
-            return { status: "found", resources: [] };
-          }
-          return {
-            status: "found",
-            resources: [
-              {
-                id: "jive-sh/app-b/7",
-                organization: "jive-sh",
-                repository: "app-b",
-                number: 7,
-                title: "chore(deps): update @jive-sh/example-consumer to 1.4.0",
-                body: "",
-                state: "open",
-                draft: false,
-                head: "renovate/example-consumer",
-                headCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                base: "main",
-                author: "renovate[bot]",
-                labels: ["dependencies"],
-                url: "https://github.com/jive-sh/app-b/pull/7",
-              },
-            ],
-          };
-        }
         throw new Error(`unexpected call ${call.module}.${call.function}`);
       },
     });
 
-    expect(result.endState).toBe("adopted");
-    expect(result.visitedSteps).toEqual(["evaluateDependencyChange", "runCi", "mergeUnderPolicy", "verifyRelease", "trackDownstreamAdoption"]);
+    // Before, this ended adopted with the release verified, though the registry showed no version and app-b was still
+    // updating. A validated publisher proves no release, so the task ends release unknown and adoption is never claimed.
+    expect(result.endState).toBe("releaseUnknown");
+    expect(result.visitedSteps).toEqual(["evaluateDependencyChange", "runCi", "mergeUnderPolicy", "verifyRelease"]);
     expect(result.fields.ciRuns).toBe(1);
     expect(result.fields.migrationAttempts).toBe(0);
     expect(result.fields.mergeCommit).toEqual(Option.some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-    expect(result.fields.releaseVerified).toBe(true);
-    expect(result.fields.adoptedDownstreamRepos).toEqual(["jive-sh/app-a"]);
+    expect(result.fields.releaseCheck).toBe("unknown");
+    expect(result.fields.adoptionCheck).toBe("notChecked");
+    expect(result.fields.adoptedDownstreamRepos).toEqual([]);
+    expect(result.resourceCalls.map(callKey)).not.toContain("pullRequests.list");
+    expect(taskFileOf(result, "release.json")).toMatchObject({ status: "unknown", packageName: "@jive-sh/example-consumer", releaseVersion: "1.4.0" });
+    const lastNote = Option.getOrElse(
+      Option.map(Arr.last(result.notes), ({ note }) => note),
+      () => "",
+    );
+    expect(lastNote.startsWith("Release unknown: ")).toBe(true);
+    expect(lastNote).toContain("the package registry doesn't report which versions are published, so nothing shows that version 1.4.0 is out.");
   });
 
-  test("Path C: major version bump passes invariants -> CI failure -> agent migrates -> checkRetryBudget routes back to runCi -> passes and adopts", async () => {
+  test("Path C: major version bump passes invariants -> CI failure -> agent migrates -> checkRetryBudget routes back to runCi -> passes, merges, nothing to release", async () => {
     const initialSha = "1111111111111111111111111111111111111111";
     const migratedSha = "2222222222222222222222222222222222222222";
     const result = await simulateWorkflow({
@@ -933,7 +940,9 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
       },
     });
 
-    expect(result.endState).toBe("adopted");
+    // Before, this ended adopted with the release verified, though the repository publishes nothing and no check ran. It
+    // ends nothing to release now, and nothing is asked of the package registry.
+    expect(result.endState).toBe("nothingToRelease");
     expect(result.visitedSteps).toEqual([
       "evaluateDependencyChange",
       "runCi",
@@ -942,12 +951,13 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
       "runCi",
       "mergeUnderPolicy",
       "verifyRelease",
-      "trackDownstreamAdoption",
     ]);
     expect(result.fields.ciRuns).toBe(2);
     expect(result.fields.migrationAttempts).toBe(1);
     expect(result.fields.headCommit).toBe(migratedSha);
-    expect(result.fields.releaseVerified).toBe(true);
+    expect(result.fields.releaseCheck).toBe("nothingToRelease");
+    expect(result.resourceCalls.map(callKey)).not.toContain("packages.get");
+    expect(taskFileOf(result, "release.json")).toMatchObject({ status: "nothingToRelease", repository: "jive-sh/example-consumer" });
     expect(result.agentPrompts).toHaveLength(1);
 
     // The agent read the tree at the head CI failed on, the commit was pinned to that head, and the commit merged is the
@@ -1151,8 +1161,8 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
       },
     });
 
-    expect(result.endState).toBe("adopted");
-    expect(result.visitedSteps).toEqual(["evaluateDependencyChange", "runCi", "mergeUnderPolicy", "verifyRelease", "trackDownstreamAdoption"]);
+    expect(result.endState).toBe("nothingToRelease");
+    expect(result.visitedSteps).toEqual(["evaluateDependencyChange", "runCi", "mergeUnderPolicy", "verifyRelease"]);
     expect(result.agentPrompts).toHaveLength(0);
     expect(checkCall).toBe(3);
     expect(sleepSpy).toHaveBeenCalledTimes(2);
@@ -1386,7 +1396,6 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
     { step: "migrateConsumer", call: "repositories.commitSource", ciPasses: false },
     { step: "mergeUnderPolicy", call: "pullRequests.merge", ciPasses: true },
     { step: "verifyRelease", call: "packages.get", ciPasses: true },
-    { step: "trackDownstreamAdoption", call: "pullRequests.list", ciPasses: true },
   ])("$step ends the task through explainAndEscalate when $call is refused, by the organization or in its answer", async ({ step, call, ciPasses }) => {
     const input: SimulationInput = { initialFields: refusalTask(), agentOutputs: [appliedPlan("src/a.ts")], resourcesHandler: answeringHost({ ciPasses }) };
     const byOrganization = await simulateWorkflow(input, { ...SIMULATION_DEFAULTS, refused: [call] });
@@ -1400,6 +1409,291 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
       expect(result.fields.escalationReference).toEqual(Option.some("https://github.com/jive-sh/example-consumer/pull/42#issuecomment-606"));
     }
     if (step === "migrateConsumer") expect(byOrganization.fields.migrationAttempts).toBe(0);
+  });
+
+  /** A validated publisher in the consumer's repository, as the registry lists one. */
+  const consumerPublisher = {
+    repository: { owner: "jive-sh", name: "example-consumer" },
+    workflowFile: "release.yml",
+    environment: "npm",
+    status: "validated",
+  };
+
+  test.each([
+    { field: "id", resource: { ...publishedPackage.resource, id: "@jive-sh/other" }, reason: "a different package" },
+    { field: "name", resource: { ...publishedPackage.resource, name: "@jive-sh/other" }, reason: "a different package" },
+    {
+      field: "publisher",
+      resource: { ...publishedPackage.resource, publishers: [{ ...consumerPublisher, repository: { owner: "other", name: "example-consumer" } }] },
+      reason: "no validated trusted publisher",
+    },
+  ])("verifyRelease escalates a registry record with the wrong $field, and never reaches adoption", async ({ resource, reason }) => {
+    const host = answeringHost({ ciPasses: true });
+    const result = await simulateWorkflow({
+      initialFields: { ...refusalTask(), releaseVersion: Option.some("1.4.0") },
+      agentOutputs: [],
+      resourcesHandler: (call) => (callKey(call) === "packages.get" ? { status: "found", resource } : host(call)),
+    });
+    expect(result.endState).toBe("escalated");
+    expect(result.visitedSteps.slice(-2)).toEqual(["verifyRelease", "explainAndEscalate"]);
+    expect(result.fields.releaseCheck).toBe("notChecked");
+    expect(Option.getOrElse(result.fields.escalationReason, () => "")).toContain(reason);
+    expect(result.resourceCalls.map(callKey)).not.toContain("pullRequests.list");
+  });
+
+  /** When the consumers are checked in these tests, in unix milliseconds. */
+  const RELEASED_AT = 1_800_000_000_000;
+  const HOUR_MS = 60 * 60 * 1000;
+
+  /** A task whose release is proven, so `trackDownstreamAdoption` checks its consumers. */
+  const releasedTask = (overrides: Readonly<Record<string, unknown>> = {}) =>
+    baseInput({
+      policy: { ...DEFAULT_REPOSITORY_POLICY, publishToRegistry: true },
+      releasePackage: "@jive-sh/example-consumer",
+      releaseVersion: "1.4.0",
+      releaseCheck: "proven",
+      ...overrides,
+    });
+
+  /** A pull request of app-a with `title`, in `state`. */
+  const consumerPullRequest = (input: { readonly title: string; readonly state: "open" | "closed" | "merged" }) => ({
+    id: "jive-sh/app-a/7",
+    organization: "jive-sh",
+    repository: "app-a",
+    number: 7,
+    title: input.title,
+    body: "",
+    state: input.state,
+    draft: false,
+    head: "renovate/example-consumer",
+    headCommit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    base: "main",
+    author: "renovate[bot]",
+    labels: ["dependencies"],
+    url: "https://github.com/jive-sh/app-a/pull/7",
+  });
+  const UPDATE_TITLE = "chore(deps): update dependency @jive-sh/example-consumer to v1.4.0";
+
+  /** Runs `trackDownstreamAdoption` once at `now`, with the git host answering `answer`. */
+  const checkAdoption = async (input: {
+    readonly fields: DependencyUpdateFields;
+    readonly answer: (call: RecordedResourceCall) => unknown;
+    readonly failures: ResourceFailures;
+    readonly now: number;
+  }) => {
+    const { service: resources, calls } = makeFakeResources(input.answer, input.failures);
+    const exit = await Effect.runPromiseExit(
+      pipe(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(input.now);
+          return yield* trackDownstreamAdoption.run({
+            taskId: "task-42",
+            maybeModelChoice: Option.none(),
+            fields: input.fields,
+            files: [],
+            notes: [],
+            lastFingerprint: Option.none(),
+            resources: {},
+            maybeAffinityBranch: Option.none(),
+            maybeGitCheckout: Option.none(),
+          });
+        }),
+        Effect.provideService(Resources.Resources, resources),
+        Effect.provide(TestClock.layer()),
+      ),
+    );
+    return { exit, calls };
+  };
+
+  /** The `adoptionCheck` field and the start of the note each end of `trackDownstreamAdoption` writes. */
+  const ADOPTION_WORDS = {
+    adopted: { check: "proven", note: "Adopted: " },
+    pending: { check: "pending", note: "Adoption pending: " },
+    unknown: { check: "unknown", note: "Adoption unknown: " },
+  } as const;
+
+  test.each([
+    {
+      name: "no list of consumers",
+      consumers: "none",
+      answer: { status: "found", resources: [] },
+      endState: "unknown",
+      words: ADOPTION_WORDS.unknown,
+      pending: [],
+      unknown: [],
+    },
+    {
+      name: "an empty list of consumers",
+      consumers: [],
+      answer: { status: "found", resources: [] },
+      endState: "adopted",
+      words: ADOPTION_WORDS.adopted,
+      pending: [],
+      unknown: [],
+    },
+    {
+      name: "a consumer with no pull requests",
+      consumers: ["jive-sh/app-a"],
+      answer: { status: "found", resources: [] },
+      endState: "unknown",
+      words: ADOPTION_WORDS.unknown,
+      pending: [],
+      unknown: ["jive-sh/app-a"],
+    },
+    {
+      name: "an unreachable consumer",
+      consumers: ["jive-sh/app-a"],
+      answer: { status: "missing" },
+      endState: "unknown",
+      words: ADOPTION_WORDS.unknown,
+      pending: [],
+      unknown: ["jive-sh/app-a"],
+    },
+    {
+      name: "an update closed without a merge",
+      consumers: ["jive-sh/app-a"],
+      answer: { status: "found", resources: [consumerPullRequest({ title: UPDATE_TITLE, state: "closed" })] },
+      endState: "unknown",
+      words: ADOPTION_WORDS.unknown,
+      pending: [],
+      unknown: ["jive-sh/app-a"],
+    },
+    {
+      name: "a merged update, which shows no version on the default branch",
+      consumers: ["jive-sh/app-a"],
+      answer: { status: "found", resources: [consumerPullRequest({ title: UPDATE_TITLE, state: "merged" })] },
+      endState: "unknown",
+      words: ADOPTION_WORDS.unknown,
+      pending: [],
+      unknown: ["jive-sh/app-a"],
+    },
+    {
+      name: "an open update of a package with a similar name",
+      consumers: ["jive-sh/app-a"],
+      answer: { status: "found", resources: [consumerPullRequest({ title: "Update @jive-sh/example-consumer-tools to 1.4.0", state: "open" })] },
+      endState: "unknown",
+      words: ADOPTION_WORDS.unknown,
+      pending: [],
+      unknown: ["jive-sh/app-a"],
+    },
+    {
+      name: "an open update of exactly this package",
+      consumers: ["jive-sh/app-a"],
+      answer: { status: "found", resources: [consumerPullRequest({ title: UPDATE_TITLE, state: "open" })] },
+      endState: "pending",
+      words: ADOPTION_WORDS.pending,
+      pending: ["jive-sh/app-a"],
+      unknown: [],
+    },
+  ])("adoption with $name ends $endState, and nothing counts as adopted without proof", async ({ consumers, answer, endState, words, pending, unknown }) => {
+    const fields = releasedTask(consumers === "none" ? {} : { downstreamRepos: consumers });
+    const { exit, calls } = await checkAdoption({ fields, answer: () => answer, failures: NO_FAILURES, now: RELEASED_AT });
+    const outcome = Option.getOrThrow(Exit.getSuccess(exit));
+    expect(outcome.endState).toBe(endState);
+    const written = Option.getOrThrow(outcome.maybeFields);
+    expect(written).toMatchObject({ adoptionCheck: words.check, adoptedDownstreamRepos: [] });
+    if (consumers !== "none") {
+      expect(written).toMatchObject({ pendingDownstreamRepos: pending, unknownDownstreamRepos: unknown, adoptionLastCheckedAt: Option.some(RELEASED_AT) });
+    }
+    expect(calls).toHaveLength(consumers === "none" ? 0 : consumers.length);
+    const report = Option.getOrThrow(Arr.findFirst(outcome.files, (file) => file.name === "adoption.json"));
+    expect(decodeJson(new TextDecoder().decode(report.bytes))).toMatchObject({ status: endState });
+    expect(Option.getOrElse(outcome.maybeNote, () => "").startsWith(words.note)).toBe(true);
+  });
+
+  /** A consumer still updating, checked first at `RELEASED_AT` and last at `lastCheckedAt`. */
+  const stillUpdating = (input: { readonly lastCheckedAt: number; readonly wait: Readonly<Record<string, number>> }) =>
+    releasedTask({
+      downstreamRepos: ["jive-sh/app-a"],
+      pendingDownstreamRepos: ["jive-sh/app-a"],
+      adoptionCheck: "pending",
+      adoptionFirstCheckedAt: RELEASED_AT,
+      adoptionLastCheckedAt: input.lastCheckedAt,
+      adoptionWait: input.wait,
+    });
+  const openUpdate = () => ({ status: "found", resources: [consumerPullRequest({ title: UPDATE_TITLE, state: "open" })] });
+
+  test.each([
+    { name: "the default wait", wait: { checkEveryHours: 6, giveUpAfterDays: 7 }, everyHours: 6, days: 7 },
+    { name: "an organization's own wait", wait: { checkEveryHours: 1, giveUpAfterDays: 1 }, everyHours: 1, days: 1 },
+  ])("with $name, a consumer still updating is checked again after the wait, and the waiting ends", async ({ wait, everyHours, days }) => {
+    // Too soon: the run waits as an outside service that isn't ready, until the next check is due, and asks nothing.
+    const tooSoon = await checkAdoption({
+      fields: stillUpdating({ lastCheckedAt: RELEASED_AT, wait }),
+      answer: openUpdate,
+      failures: NO_FAILURES,
+      now: RELEASED_AT + everyHours * HOUR_MS - 1,
+    });
+    expect(tooSoon.calls).toEqual([]);
+    const maybeWait = Exit.isFailure(tooSoon.exit) ? Cause.findErrorOption(tooSoon.exit.cause) : Option.none();
+    expect(Option.getOrThrow(maybeWait)).toMatchObject({
+      _tag: "OutsideServiceUnavailable",
+      service: DOWNSTREAM_REPOSITORIES_SERVICE,
+      retryAt: Option.some(RELEASED_AT + everyHours * HOUR_MS),
+    });
+
+    // Due, and within the wait: checked again, still pending, and it keeps when the wait started.
+    const due = await checkAdoption({
+      fields: stillUpdating({ lastCheckedAt: RELEASED_AT, wait }),
+      answer: openUpdate,
+      failures: NO_FAILURES,
+      now: RELEASED_AT + everyHours * HOUR_MS,
+    });
+    const dueOutcome = Option.getOrThrow(Exit.getSuccess(due.exit));
+    expect(dueOutcome.endState).toBe("pending");
+    expect(Option.getOrThrow(dueOutcome.maybeFields)).toMatchObject({
+      adoptionFirstCheckedAt: Option.some(RELEASED_AT),
+      adoptionLastCheckedAt: Option.some(RELEASED_AT + everyHours * HOUR_MS),
+    });
+
+    // The wait is over: still pending, it ends the loop.
+    const over = await checkAdoption({
+      fields: stillUpdating({ lastCheckedAt: RELEASED_AT + days * 24 * HOUR_MS - everyHours * HOUR_MS, wait }),
+      answer: openUpdate,
+      failures: NO_FAILURES,
+      now: RELEASED_AT + days * 24 * HOUR_MS,
+    });
+    const overOutcome = Option.getOrThrow(Exit.getSuccess(over.exit));
+    expect(overOutcome.endState).toBe("stillPending");
+    expect(Option.getOrThrow(overOutcome.maybeFields)).toMatchObject({ adoptionCheck: "pending", pendingDownstreamRepos: ["jive-sh/app-a"] });
+    expect(Option.getOrElse(overOutcome.maybeNote, () => "")).toContain(`after ${days} days of checks, so the wait ended`);
+  });
+
+  test("a consumer still updating beside one that can't be known ends adoption unknown, not pending", async () => {
+    const { exit } = await checkAdoption({
+      fields: releasedTask({ downstreamRepos: ["jive-sh/app-a", "jive-sh/app-b"] }),
+      answer: (call) => (call.args["repository"] === "app-a" ? openUpdate() : { status: "missing" }),
+      failures: NO_FAILURES,
+      now: RELEASED_AT,
+    });
+    const outcome = Option.getOrThrow(Exit.getSuccess(exit));
+    expect(outcome.endState).toBe("unknown");
+    expect(Option.getOrThrow(outcome.maybeFields)).toMatchObject({
+      adoptionCheck: "unknown",
+      adoptedDownstreamRepos: [],
+      pendingDownstreamRepos: ["jive-sh/app-a"],
+      unknownDownstreamRepos: ["jive-sh/app-b"],
+    });
+  });
+
+  test.each([
+    { name: "by the organization", failures: { outageOnceFor: [], refused: ["pullRequests.list"] }, answer: { status: "found", resources: [] } },
+    { name: "in the connector's answer", failures: NO_FAILURES, answer: { status: "refused", reason: "the connector's policy refuses this call" } },
+  ])("trackDownstreamAdoption ends refused, with why, when pullRequests.list is refused $name", async ({ failures, answer }) => {
+    const { exit } = await checkAdoption({ fields: releasedTask({ downstreamRepos: ["jive-sh/app-a"] }), answer: () => answer, failures, now: RELEASED_AT });
+    const outcome = Option.getOrThrow(Exit.getSuccess(exit));
+    expect(outcome.endState).toBe("refused");
+    expect(outcome.maybeFields).toEqual(Option.some({ escalationReason: Option.some(expect.stringContaining("pullRequests.list")) }));
+  });
+
+  test("a consumer's outage is no try, and leaves the adoption check as it was", async () => {
+    const { exit } = await checkAdoption({
+      fields: releasedTask({ downstreamRepos: ["jive-sh/app-a"] }),
+      answer: openUpdate,
+      failures: { outageOnceFor: ["pullRequests.list"], refused: [] },
+      now: RELEASED_AT,
+    });
+    expect(Exit.isFailure(exit) ? Option.map(outageOf(exit.cause), ({ service }) => service) : Option.none()).toEqual(Option.some("organization"));
   });
 
   test("a refused escalation comment ends the task escalated, and its note says the explanation was never posted", async () => {

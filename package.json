@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "name": "jive-agentic-workflow-dependency-updates",
   "description": "Dependency updates workflow: evaluates Renovate pull requests against invariants, runs CI, migrates consumers within an explicit task-level retry budget, merges under repository policy, verifies releases, and tracks downstream adoption.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -27,14 +27,14 @@
     }
   },
   "peerDependencies": {
-    "@jive-sh/workflow-platform": "^7.1.0",
+    "@jive-sh/workflow-platform": "^7.3.0 || ^8.6.0",
     "effect": "^4.1.7"
   },
   "dependencies": {
     "jive-resource-provider-git-host": "0.6.0"
   },
   "devDependencies": {
-    "@jive-sh/workflow-platform": "7.1.0",
+    "@jive-sh/workflow-platform": "8.6.0",
     "@types/bun": "^1.4.5",
     "convex": "^1.51.0",
     "effect": "4.1.7",

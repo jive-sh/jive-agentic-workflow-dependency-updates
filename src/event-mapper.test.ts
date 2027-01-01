@@ -340,6 +340,9 @@ describe("mapPullRequestEvent and makePullRequestEventMapper", () => {
     expect(decodedOpened.prAuthor).toEqual(Option.some("renovate[bot]"));
     expect(decodedOpened.prLabels).toEqual(["dependencies", "automated"]);
     expect(decodedOpened.policy).toEqual(DEFAULT_REPOSITORY_POLICY);
+    // A pull request event names no consumers, so the task has no list of them, which is not an empty list.
+    expect(decodedOpened.downstreamRepos).toEqual(Option.none());
+    expect(decodedOpened.adoptionWait).toEqual({ checkEveryHours: 6, giveUpAfterDays: 7 });
     expect(evaluateInvariants(decodedOpened).violatesInvariant).toBe(false);
 
     const maybeSynchronized = mapPullRequestEvent(
@@ -489,6 +492,7 @@ describe("mapPullRequestEvent and makePullRequestEventMapper", () => {
       policy: customPolicy,
       branchPrefixes: ["deps/"],
       retryBudget: 5,
+      adoptionWait: { checkEveryHours: 12, giveUpAfterDays: 3 },
     });
 
     const maybeMapped = customMapper(
@@ -501,6 +505,7 @@ describe("mapPullRequestEvent and makePullRequestEventMapper", () => {
     const decoded = decodeTaskFields(Option.getOrThrow(maybeMapped));
     expect(decoded.prAuthor).toEqual(Option.some("custom-org[bot]"));
     expect(decoded.retryBudget).toBe(5);
+    expect(decoded.adoptionWait).toEqual({ checkEveryHours: 12, giveUpAfterDays: 3 });
     expect(decoded.policy.allowedPrAuthors).toEqual(["renovate[bot]", "renovate", "custom-org[bot]"]);
     expect(evaluateInvariants(decoded).violatesInvariant).toBe(false);
 
