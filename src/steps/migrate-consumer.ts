@@ -1,11 +1,10 @@
 import { AgentRunner, FileStore, MAX_FIELDS_BYTES, OutsideServiceUnavailable, Resources, type StepInput, Workflow } from "@jive-sh/workflow-platform";
 import { Data, Effect, Option, pipe, Result, Schema } from "effect";
-import { FetchHttpClient } from "effect/http";
-import { commitSourceArguments, type CommitSourceInput, type RepositoryPin } from "jive-resource-provider-git-host";
+import { commitSourceArguments, type CommitSourceInput } from "jive-resource-provider-git-host";
 import { type GitHostOperations, makeGitHostOperations, PULL_REQUESTS_RESOURCE, REPOSITORY_RESOURCE } from "../git-host-operations";
 import { CI_WORKFLOWS_FOLDER, findMigrationRefusals } from "../migration-paths";
 import { CallRefused, endingUnlessOutage, refusedOutcome } from "../organization-calls";
-import { downloadTree, isTreeAfterChanges, type RepositoryTree, withTreeFolder } from "../repository-source";
+import { isTreeAfterChanges, type RepositoryTree, treeAt, TreeReading, withTreeFolder } from "../repository-source";
 import type { DependencyUpdateFields } from "../task";
 import { CI_REPORT_FILE, decodeJsonObjectFromText, jsonFile, MIGRATION_FILE, readOptionalTaskFile, step } from "./shared";
 
@@ -56,20 +55,6 @@ const stoppedWithoutCommit = (input: { readonly reason: string; readonly report:
     Workflow.withNote(input.reason),
   );
 
-/** The repository's tree at `commit`, through the address `repositories.archiveLink` issues for it; none when the host holds no such commit. */
-const treeAt = function* (input: { readonly gitHost: GitHostOperations; readonly pin: RepositoryPin; readonly commit: string }) {
-  const linkAnswer = yield* input.gitHost.repository.archiveLink(input.commit, Option.some(input.pin));
-  if (linkAnswer.status === "refused") {
-    return yield* Effect.fail(new CallRefused({ call: `repositories.archiveLink at ${input.commit}`, reason: linkAnswer.reason }));
-  }
-  if (linkAnswer.status === "missing") return Option.none<RepositoryTree>();
-  const tree = yield* pipe(
-    Effect.gen(() => downloadTree({ url: linkAnswer.url, commit: input.commit })),
-    Effect.provide(FetchHttpClient.layer),
-  );
-  return Option.some(tree);
-};
-
 /** What sending a migration's commit did: the commit it made, or why it made none. */
 type CommitOutcome = Data.TaggedEnum<{ Committed: { readonly commit: string }; NotCommitted: { readonly reason: string } }>;
 const CommitOutcome = Data.taggedEnum<CommitOutcome>();
@@ -102,7 +87,7 @@ const sendCommit = function* (input: { readonly gitHost: GitHostOperations; read
     if (Result.isFailure(sent)) return yield* Effect.fail(sent.failure);
     return CommitOutcome.NotCommitted({ reason: moved });
   }
-  const maybeAfter = yield* treeAt({ gitHost, pin: commit.pin, commit: head });
+  const maybeAfter = yield* treeAt({ gitHost, pin: commit.pin, commit: head, reading: TreeReading.Whole() });
   if (Option.exists(maybeAfter, (after) => isTreeAfterChanges({ before: tree, writes: commit.files, deletions: commit.deletions, after }))) {
     return CommitOutcome.Committed({ commit: head });
   }
@@ -177,7 +162,7 @@ const migrateConsumerRun = function* ({ fields, files }: StepInput<DependencyUpd
   const pin = { repositoryImmutableId: repoAnswer.resource.immutableId, ownerImmutableId: repoAnswer.resource.ownerImmutableId };
   const nextAttempt = fields.migrationAttempts + 1;
 
-  const maybeTree = yield* treeAt({ gitHost, pin, commit: fields.headCommit });
+  const maybeTree = yield* treeAt({ gitHost, pin, commit: fields.headCommit, reading: TreeReading.Whole() });
   if (Option.isNone(maybeTree)) {
     const reason = `git-host holds no tree of ${fields.repository} at ${fields.headCommit}, the head CI tested, so the migration agent had nothing to read`;
     return stoppedWithoutCommit({ reason, report: { status: "sourceMissing", attempt: nextAttempt, summary: reason } });

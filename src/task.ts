@@ -121,10 +121,8 @@ export const dependencyUpdateTask = TaskSchema.makeWithFiles({
     headCommit: Schema.NonEmptyString,
     /** Target branch the PR merges into (for example, `main`). */
     baseBranch: Schema.NonEmptyString,
-    /** Package name being updated (for example, `effect` or `@jive-sh/workflow-platform`). */
+    /** Package name the pull request's title names (for example, `effect`); what the update changes comes from its files. */
     dependencyName: Schema.NonEmptyString,
-    /** Replacement package name when the PR attempts to swap or rename the dependency (flagged as suspicious if different). */
-    targetPackageName: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
     /** Current version or range before the update. */
     fromVersion: Schema.NonEmptyString,
     /** Proposed version or range opened by Renovate. */
@@ -137,9 +135,7 @@ export const dependencyUpdateTask = TaskSchema.makeWithFiles({
     prAuthor: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
     /** Labels attached to the pull request on the git host (checked against `policy.blockedLabels`). */
     prLabels: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
-    /** Package registry URL the target version resolves from (checked against `policy.allowedRegistries` when present). */
-    sourceRegistry: Schema.OptionFromOptionalKey(Schema.NonEmptyString),
-    /** Suspicious signals detected at intake (for example, lockfile integrity mismatch or missing provenance). */
+    /** Suspicious signals, such as a title that disagrees with the dependency files (`evaluateDependencyChange` adds those it finds). */
     anomalies: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
     /** Explicit count of consumer migration commits applied so far by `migrateConsumer`. */
     migrationAttempts: NonNegativeInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),

@@ -1,29 +1,44 @@
 import { Resources, type StepInput, Workflow } from "@jive-sh/workflow-platform";
 import { Array as Arr, Effect, Option, pipe } from "effect";
-import { makeGitHostOperations, PULL_REQUESTS_RESOURCE } from "../git-host-operations";
+import { compareDependencyFiles, describeChange, fileVersionsOf, headPathsOf, selectDependencyFiles } from "../dependency-files";
+import { type GitHostOperations, makeGitHostOperations, PULL_REQUESTS_RESOURCE, REPOSITORY_RESOURCE } from "../git-host-operations";
+import { evaluateInvariants, isAllowedDependencyFile, titleDisagreements } from "../invariants";
 import { CallRefused, endingUnlessOutage, refusedOutcome } from "../organization-calls";
-import { evaluateInvariants } from "../invariants";
+import { type RepositoryTree, treeAt, TreeReading } from "../repository-source";
 import type { DependencyUpdateFields } from "../task";
 import { EVALUATION_FILE, jsonFile, step } from "./shared";
 
+/** The largest archive of the repository the step downloads to read the dependency files at the pull request's head. */
+export const MAX_EVALUATED_ARCHIVE_BYTES = 256 * 1024 * 1024;
+
+/** How much of each list the step keeps: in the task's fields, and in `evaluation.json`. */
+export const EVALUATION_LIMITS = { violationsInFields: 50, changedFilesInFields: 200, listedInFile: 1000 } as const;
+
+/** The first `most` of `items`, the last of them saying how many more `evaluation.json` lists. Pure. */
+const keptOf = (items: ReadonlyArray<string>, most: number, what: string): ReadonlyArray<string> =>
+  items.length <= most ? items : [...items.slice(0, most - 1), `and ${items.length - most + 1} more ${what}, listed in ${EVALUATION_FILE}`];
+
 /**
  * Step 1 — Evaluate dependency change: reads live pull request metadata (`author`, `labels`, `headCommit`) and changed
- * files (`pullRequests.files`) from `git-host`, checks for genuinely suspicious, off, or policy-violating signals
- * before running CI, and routes to `violatesInvariant` ("Yes") or `invariantSatisfied` ("No"). Major version bumps are
- * intentionally allowed so they flow cleanly into CI and `migrateConsumer`.
+ * files (`pullRequests.files`) from `git-host`, then what the pull request changes in its dependency files: each
+ * package.json and bun.lock at its head (`repositories.archiveLink`, only those files) and at its base (the head's text with
+ * the pull request's own diff undone). Every package added, removed or changed, direct or only in the lockfile, is checked
+ * against the policy; the title decides nothing, and a title that disagrees with the files is an anomaly. A change it
+ * can't read is a violation, never passed. Routes to `violatesInvariant` ("Yes") or `invariantSatisfied` ("No"). Major
+ * version bumps are intentionally allowed so they flow cleanly into CI and `migrateConsumer`.
  */
 export const evaluateDependencyChange = step.code({
   ...Workflow.STEP_DEFAULTS,
   maybeActivity: Option.some({
     ...Workflow.ACTIVITY_DEFAULTS,
     title: "Evaluate dependency change",
-    description: "Inspect the pull request metadata and changed files for suspicious signals or policy violations before running CI.",
+    description: "Read what the pull request changes in its dependency files, and check every changed package and the pull request before running CI.",
     maybeQuestion: Option.some("Violates invariant?"),
   }),
   endStates: ["violatesInvariant", "invariantSatisfied", "refused"],
   access: {
     ...Workflow.NO_ACCESS,
-    resources: [PULL_REQUESTS_RESOURCE],
+    resources: [PULL_REQUESTS_RESOURCE, REPOSITORY_RESOURCE],
     services: [Resources.Resources],
   },
   run: function* (input) {
@@ -33,6 +48,31 @@ export const evaluateDependencyChange = step.code({
     );
   },
 });
+
+/**
+ * The dependency files at `paths` in the tree at `headCommit`, and why none can be read when the git host holds no such
+ * tree. Downloads nothing when no file is to be read.
+ */
+const headFilesOf = function* (input: {
+  readonly gitHost: GitHostOperations;
+  readonly fields: DependencyUpdateFields;
+  readonly headCommit: string;
+  readonly paths: ReadonlySet<string>;
+}) {
+  const { gitHost, fields, headCommit, paths } = input;
+  const nothing: RepositoryTree = { commit: headCommit, files: new Map<string, Uint8Array>() };
+  if (paths.size === 0) return { tree: nothing, problems: [] };
+  const repoAnswer = yield* gitHost.repository.get();
+  if (repoAnswer.status === "refused") return yield* Effect.fail(new CallRefused({ call: "repositories.get", reason: repoAnswer.reason }));
+  if (repoAnswer.status === "missing") return yield* Effect.fail(new Error(`git-host could not find repository ${fields.repository}`));
+  const pin = { repositoryImmutableId: repoAnswer.resource.immutableId, ownerImmutableId: repoAnswer.resource.ownerImmutableId };
+  const reading = TreeReading.Only({ paths, maxArchiveBytes: MAX_EVALUATED_ARCHIVE_BYTES });
+  const maybeTree = yield* treeAt({ gitHost, pin, commit: headCommit, reading });
+  return Option.match(maybeTree, {
+    onNone: () => ({ tree: nothing, problems: [`git-host holds no tree of ${fields.repository} at ${headCommit}, so its dependency files can't be read`] }),
+    onSome: (tree) => ({ tree, problems: [] }),
+  });
+};
 
 /** What `evaluateDependencyChange` does; anything but an outage that stops it ends it as `refused` (`endingUnlessOutage`). */
 const evaluateDependencyChangeRun = function* ({ fields }: StepInput<DependencyUpdateFields>) {
@@ -61,46 +101,57 @@ const evaluateDependencyChangeRun = function* ({ fields }: StepInput<DependencyU
   const prLabels = Arr.dedupe([...fields.prLabels, ...prAnswer.resource.labels]);
   const headCommit = filesAnswer.headCommit;
 
+  // What the pull request changes is read from its files at the head CI will test, never from its title.
+  const isDependencyFile = (path: string) => isAllowedDependencyFile(path, fields.policy.allowedDependencyFiles);
+  const selection = selectDependencyFiles({ files: filesAnswer.files, isDependencyFile });
+  const head = yield* headFilesOf({ gitHost, fields, headCommit, paths: headPathsOf(selection.readable) });
+  const read = fileVersionsOf({ readable: selection.readable, headFiles: head.tree.files });
+  const comparison = compareDependencyFiles(read.versions);
+  const unreadable = [...selection.problems, ...head.problems, ...read.problems, ...comparison.problems];
+  const anomalies = Arr.dedupe([...fields.anomalies, ...titleDisagreements({ title: fields, changes: comparison.changes })]);
+
   const evaluation = evaluateInvariants({
-    dependencyName: fields.dependencyName,
-    targetPackageName: fields.targetPackageName,
-    fromVersion: fields.fromVersion,
-    toVersion: fields.toVersion,
-    updateType: fields.updateType,
     changedFiles,
     prAuthor: maybePrAuthor,
     prLabels,
-    sourceRegistry: fields.sourceRegistry,
-    anomalies: fields.anomalies,
+    anomalies,
     policy: fields.policy,
+    changes: comparison.changes,
+    unreadable,
   });
 
+  const { listedInFile } = EVALUATION_LIMITS;
   const report = {
     repository: fields.repository,
     pullRequestNumber: fields.pullRequestNumber,
     headCommit,
-    dependencyName: fields.dependencyName,
-    targetPackageName: Option.getOrElse(fields.targetPackageName, () => fields.dependencyName),
-    fromVersion: fields.fromVersion,
-    toVersion: fields.toVersion,
-    updateType: fields.updateType,
+    title: { dependencyName: fields.dependencyName, fromVersion: fields.fromVersion, toVersion: fields.toVersion, updateType: fields.updateType },
     author: Option.getOrElse(maybePrAuthor, () => "unknown"),
     labels: prLabels,
     changedFiles,
+    dependencyFiles: read.versions.map((file) => ({ path: file.path, atBase: Option.isSome(file.maybeBefore), atHead: Option.isSome(file.maybeAfter) })),
+    changes: comparison.changes.slice(0, listedInFile).map(describeChange),
+    changesNotListed: Math.max(0, comparison.changes.length - listedInFile),
     violatesInvariant: evaluation.violatesInvariant,
-    violations: evaluation.violations,
+    violations: evaluation.violations.slice(0, listedInFile),
+    violationsNotListed: Math.max(0, evaluation.violations.length - listedInFile),
+  };
+  const keptFields = {
+    headCommit,
+    changedFiles: changedFiles.slice(0, EVALUATION_LIMITS.changedFilesInFields),
+    prAuthor: maybePrAuthor,
+    prLabels,
+    anomalies: [...keptOf(anomalies, EVALUATION_LIMITS.violationsInFields, "anomalies")],
   };
 
   if (evaluation.violatesInvariant) {
-    const summary = evaluation.violations.join("; ");
+    const violations = keptOf(evaluation.violations, EVALUATION_LIMITS.violationsInFields, "violations");
+    const summary = violations.join("; ");
     return pipe(
       Workflow.outcome("violatesInvariant"),
       Workflow.withFields({
-        headCommit,
-        changedFiles,
-        prAuthor: maybePrAuthor,
-        prLabels,
-        invariantViolations: [...evaluation.violations],
+        ...keptFields,
+        invariantViolations: [...violations],
         escalationReason: Option.some(`Invariant violation: ${summary}`),
       }),
       Workflow.withFiles([jsonFile(EVALUATION_FILE, report)]),
@@ -110,14 +161,8 @@ const evaluateDependencyChangeRun = function* ({ fields }: StepInput<DependencyU
 
   return pipe(
     Workflow.outcome("invariantSatisfied"),
-    Workflow.withFields({
-      headCommit,
-      changedFiles,
-      prAuthor: maybePrAuthor,
-      prLabels,
-      invariantViolations: [],
-    }),
+    Workflow.withFields({ ...keptFields, invariantViolations: [] }),
     Workflow.withFiles([jsonFile(EVALUATION_FILE, report)]),
-    Workflow.withNote(`invariants satisfied for ${fields.dependencyName} ${fields.fromVersion} -> ${fields.toVersion}`),
+    Workflow.withNote(`invariants satisfied: ${comparison.changes.length} package change(s) read from ${read.versions.length} dependency file(s)`),
   );
 };
