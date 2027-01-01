@@ -5,16 +5,89 @@ Jive agentic workflow package implementing automated Renovate dependency update 
 ## Workflow Graph (`workflows/dependency-updates.bpmn`)
 
 1. **Trigger**: `Renovate opens PR` (`task` event on `repository`: `pull_request.opened`, `pull_request.synchronize`), bound via `withDependencyUpdatesEventMapper` / `withEventMapper` using `mapPullRequestEvent` or `makePullRequestEventMapper` (ignores draft PRs, malformed payloads, non-matching events, and non-matching branches/authors; organizations supply custom bot identities via `policy.allowedPrAuthors`).
-2. **Evaluate dependency change** (`code`): checks for genuinely suspicious / off / policy-violating signals (unexpected non-dependency files touched in a Renovate PR, blocked/quarantined or pinned packages, package rename or untrusted registry source mismatch, unexpected PR author — default allowed authors: `renovate[bot]`, `renovate`; organizations running a custom bot supply its login via `policy.allowedPrAuthors`, unexpected downgrade, disallowed prerelease, or flagged intake anomalies). Major version bumps are intentionally allowed to flow into CI and `migrateConsumer`.
+2. **Evaluate dependency change** (`code`): reads what the pull request really changes in its dependency files, then checks every changed package and the pull request itself ([What an update changes](#what-an-update-changes)). The title decides nothing. Major version bumps are intentionally allowed to flow into CI and `migrateConsumer`.
    - **Violates invariant? -> Yes** -> **Explain and escalate to Alex** -> `escalated`
    - **Violates invariant? -> No** -> **Run CI**
-3. **Run CI** (`code` on `machines` compute worker): polls `repositories.checkRuns` on a bounded schedule until newly pushed or in-progress checks settle, increments explicit `ciRuns`, and routes `passed` or `failed`.
+3. **Run CI** (`code` on `machines` compute worker): polls `repositories.checkRuns` on a bounded schedule until newly pushed or in-progress checks settle, increments explicit `ciRuns`, and routes `passed`, `failed` or `untested` ([What counts as tested](#what-counts-as-tested)).
    - **Passed? -> Yes** -> **Merge under repository policy** -> **Verify release** -> **Track downstream adoption**, each ending only where it has proof ([Release and adoption](#release-and-adoption))
    - **Passed? -> No** -> **Agent migrates consumer**
+   - **Passed? -> Nothing proved it works** -> **Explain and escalate to Alex** -> `escalated`
 4. **Agent migrates consumer** (`agent`, model group `migrating`): when `migrationAttempts < retryBudget`, downloads the repository's tree at the exact `headCommit` CI failed on, runs the consumer migration agent on it, and commits its fixes via `repositories.commitSource`, updating `headCommit` and incrementing `migrationAttempts` ([The consumer's source](#the-consumers-source)).
 5. **Check retry budget** (`code`): explicit BPMN step/decision (`Retry budget available?`) reading task fields `migrationAttempts`, `ciRuns`, and `retryBudget` — **no platform `maybeLimit` on lines and no `maybeRetries` on steps**.
    - **Yes** -> loops back to **Run CI**
    - **No** -> **Explain and escalate to Alex** -> `escalated`
+
+## What an update changes
+
+The workflow merges updates by itself, so **Evaluate dependency change** reads what an update really changes from its
+files. The pull request's title is only a label. When the title disagrees with the files, the files win, and the
+disagreement is an anomaly that escalates.
+
+**Which files.** The step reads every `package.json` and `bun.lock` the pull request changes. Any other dependency file
+it changes (`policy.allowedDependencyFiles`: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, the binary `bun.lockb`,
+`Cargo.lock`, `go.sum`, a `Dockerfile` and the rest) can't be read, so the update escalates and says which file. A file
+that is no dependency file escalates as before.
+
+**Head and base.** The files at the head are downloaded through `repositories.archiveLink` at the exact commit the
+pull request lists. Only those files are kept. An archive over 256 MiB is not read, and neither is a file over 16 MiB; either escalates. The git-host contract
+(`jive-resource-provider-git-host@0.6.0`) gives no merge-base commit. So the files at the base are rebuilt from the head:
+the step undoes the pull request's own diff of each file (`pullRequests.files` gives it). GitHub measures that diff from
+the merge base, so a change that landed on the base branch after the pull request was opened never counts as the pull
+request's. If a diff doesn't fit the head's file line for line, the update escalates. It also escalates when the git host
+gives no diff for a file that changed, which happens to a binary file or one too large to show.
+
+**What counts as a change.** Every package the pull request adds, removes or changes, in either kind of file:
+
+- In `package.json`: each entry of `dependencies`, `devDependencies`, `optionalDependencies`, `peerDependencies`,
+  `overrides` and `resolutions`, and `packageManager`. A change to any other field, such as `scripts`, escalates.
+  `engines` may change.
+- In `bun.lock`: each entry of `packages`, whether a direct dependency or only something one depends on. A change
+  outside `packages` and `workspaces` (`trustedDependencies`, `patchedDependencies`, `overrides`, `lockfileVersion`)
+  escalates. Versions 1 and 2 of the format are read; any other escalates.
+
+Each change records the package's name, its version or reference before and after, and where it comes from.
+
+| A reference like | Comes from | Outcome |
+| --- | --- | --- |
+| `^4.2.0`, `4.2.0`, `latest` | the registry the install uses; `bun.lock` names which | Checked by the rules below |
+| `npm:other@^1` (an alias) | the package `other` | A name that differs from before is a rename, which escalates |
+| `github:owner/repo`, `git+https://…`, `owner/repo` | git | Escalates: not a registry |
+| `https://…/package.tgz` | a tarball's address | Escalates: not a registry |
+| `file:../x`, `link:../x`, `./x` | a path on the disk | Escalates: not a registry |
+| `workspace:*` | another package of the repository | Allowed |
+| `catalog:` and any other | unknown | Escalates: the workflow can't read it |
+
+In `bun.lock`, a package from the default npm registry has an empty registry, which means `https://registry.npmjs.org`.
+A package from any other registry names the address it downloads from. That address must be under one of
+`policy.allowedRegistries`.
+
+**The rules**, run over every changed package, direct or only in the lockfile:
+
+- A package in `policy.blockedPackages` or `policy.pinnedPackages` escalates wherever it is, a grouped update and a
+  lockfile included.
+- A direct dependency added or removed escalates, since an update only changes versions. A new package in the
+  lockfile is normal and is not a violation by itself, but every other rule applies to it.
+- A package whose name changes at the same place (an alias that points elsewhere) is a rename and escalates.
+- It must come from an allowed registry, as the table says.
+- A lower version than before escalates (a downgrade), and so does a prerelease unless `policy.allowPrerelease` is set.
+- The same version with a different integrity hash in `bun.lock` escalates: it downloads something else. So does the same
+  version and hash with other dependencies or commands recorded for it.
+
+The pull request's labels, its author and its non-dependency files are checked as before. `evaluation.json` lists
+every change (up to 1,000) and every violation. The task's fields keep up to 50 violations and 200 changed files.
+
+## What counts as tested
+
+**Run CI** merges only what a check proved:
+
+- `passed`: every check has finished, none failed, at least one **succeeded**, and every check in
+  `policy.requiredChecks` succeeded.
+- `failed`: a check failed, or checks were still running when the wait ended. The migration agent takes it.
+- `untested`: nothing failed, but nothing proved the update works. Every check was skipped or neutral, a required check
+  was skipped, neutral or never reported, or no check ran at all. A migration can't fix that, so the task goes to
+  **Explain and escalate to Alex**, not to the migration agent.
+
+Skipped and neutral checks are listed in `ci-report.json` (`notProving`), and they never count as passing.
 
 ## Release and adoption
 
@@ -63,7 +136,7 @@ platform line limit or step retries.
 
 | Resource | Provider | Type | Permissions | Notes |
 | --- | --- | --- | --- | --- |
-| `repository` | `git-host` | `repository` | `read`, `write-source` | Uses `gitHostClient`: `get`, `checkRuns`, `archiveLink`, `commitSource` and typed events `pull_request.opened`, `pull_request.synchronize` (`jive-resource-provider-git-host@0.6.0`) |
+| `repository` | `git-host` | `repository` | `read`, `write-source` | Uses `gitHostClient`: `get`, `checkRuns`, `archiveLink` (the consumer's tree for the migration agent, and the dependency files for **Evaluate dependency change**), `commitSource` and typed events `pull_request.opened`, `pull_request.synchronize` (`jive-resource-provider-git-host@0.6.0`) |
 | `pullRequests` | `git-host` | `pullRequest` | `read`, `write-source`, `comment`, `merge` | Uses `gitHostPullRequestClient`: `get`, `files`, `comment`, `merge`, plus `pullRequests.list` (`jive-resource-provider-git-host@0.6.0`) |
 | `packageRegistry` | `package-registry` | `package` | `publish` | Uses `packages.get` (`jive-resource-provider-package-registry@0.3.0`) |
 | `machines` | `compute` | `worker` | `run` | Dedicated worker pool for `runCi` |

@@ -343,7 +343,7 @@ describe("mapPullRequestEvent and makePullRequestEventMapper", () => {
     // A pull request event names no consumers, so the task has no list of them, which is not an empty list.
     expect(decodedOpened.downstreamRepos).toEqual(Option.none());
     expect(decodedOpened.adoptionWait).toEqual({ checkEveryHours: 6, giveUpAfterDays: 7 });
-    expect(evaluateInvariants(decodedOpened).violatesInvariant).toBe(false);
+    expect(evaluateInvariants({ ...decodedOpened, changes: [], unreadable: [] }).violatesInvariant).toBe(false);
 
     const maybeSynchronized = mapPullRequestEvent(
       defaultEnvelope(
@@ -366,7 +366,7 @@ describe("mapPullRequestEvent and makePullRequestEventMapper", () => {
     expect(decodedSync.headCommit).toBe("2222222222222222222222222222222222222222");
     expect(decodedSync.toVersion).toBe("5.0.0");
     expect(decodedSync.updateType).toBe("major");
-    expect(evaluateInvariants(decodedSync).violatesInvariant).toBe(false);
+    expect(evaluateInvariants({ ...decodedSync, changes: [], unreadable: [] }).violatesInvariant).toBe(false);
   });
 
   test("cleanly ignores draft PRs, non-matching events, non-Renovate PRs, and malformed payloads", () => {
@@ -507,7 +507,7 @@ describe("mapPullRequestEvent and makePullRequestEventMapper", () => {
     expect(decoded.retryBudget).toBe(5);
     expect(decoded.adoptionWait).toEqual({ checkEveryHours: 12, giveUpAfterDays: 3 });
     expect(decoded.policy.allowedPrAuthors).toEqual(["renovate[bot]", "renovate", "custom-org[bot]"]);
-    expect(evaluateInvariants(decoded).violatesInvariant).toBe(false);
+    expect(evaluateInvariants({ ...decoded, changes: [], unreadable: [] }).violatesInvariant).toBe(false);
 
     const auditModeMapper = makePullRequestEventMapper({
       ...DEFAULT_PULL_REQUEST_EVENT_MAPPER_CONFIG,
@@ -520,7 +520,7 @@ describe("mapPullRequestEvent and makePullRequestEventMapper", () => {
       }),
     );
     expect(Option.isSome(maybeUnexpectedAuthorMapped)).toBe(true);
-    const auditEvaluation = evaluateInvariants(decodeTaskFields(Option.getOrThrow(maybeUnexpectedAuthorMapped)));
+    const auditEvaluation = evaluateInvariants({ ...decodeTaskFields(Option.getOrThrow(maybeUnexpectedAuthorMapped)), changes: [], unreadable: [] });
     expect(auditEvaluation.violatesInvariant).toBe(true);
     expect(Option.getOrThrow(Arr.head(auditEvaluation.violations))).toContain('unexpected PR author "untrusted-actor"');
   });

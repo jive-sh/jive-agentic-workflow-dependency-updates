@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Dependency updates workflow: Renovate opens a PR, invariants are checked before CI runs, CI failures invoke the
+<!-- Dependency updates workflow: Renovate opens a PR, invariants are checked on what its dependency files change before
+     CI runs, CI that proves nothing (every check skipped or neutral, a required check not succeeded) escalates, CI failures invoke the
      consumer migration agent and route through an explicit task-data Retry budget available? step/decision (with no
      hardcoded platform retry limits), passing PRs merge under repository policy (escalating cleanly on conflict or
      policy refusal), verify the release, and track downstream adoption. A step whose call the organization or a
@@ -43,6 +44,7 @@
       <bpmn:incoming>fromRunCi</bpmn:incoming>
       <bpmn:outgoing>ciSucceeded</bpmn:outgoing>
       <bpmn:outgoing>ciFailed</bpmn:outgoing>
+      <bpmn:outgoing>ciUntested</bpmn:outgoing>
       <bpmn:outgoing>ciRefused</bpmn:outgoing>
     </bpmn:exclusiveGateway>
 
@@ -69,6 +71,7 @@
     <bpmn:exclusiveGateway id="escalateJoin">
       <bpmn:incoming>invariantViolated</bpmn:incoming>
       <bpmn:incoming>evaluationRefused</bpmn:incoming>
+      <bpmn:incoming>ciUntested</bpmn:incoming>
       <bpmn:incoming>ciRefused</bpmn:incoming>
       <bpmn:incoming>migrationRefused</bpmn:incoming>
       <bpmn:incoming>retryExhausted</bpmn:incoming>
@@ -127,7 +130,7 @@
     </bpmn:exclusiveGateway>
 
     <bpmn:endEvent id="endEscalated" name="escalated" jive:end="escalated">
-      <bpmn:documentation>A person has to look: the pull request broke an invariant, used up its retry budget, or a call was refused. The explanation is on the pull request.</bpmn:documentation>
+      <bpmn:documentation>A person has to look: the pull request broke an invariant or changed what can't be read, nothing proved it works, it used up its retry budget, or a call was refused. The explanation is on the pull request.</bpmn:documentation>
       <bpmn:incoming>toEscalated</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:endEvent id="endAdopted" name="adopted" jive:end="adopted">
@@ -161,6 +164,7 @@
     <bpmn:sequenceFlow id="fromRunCi" sourceRef="runCi" targetRef="ciPassed" />
     <bpmn:sequenceFlow id="ciSucceeded" name="passed" sourceRef="ciPassed" targetRef="mergeUnderPolicy" jive:guard="Yes" />
     <bpmn:sequenceFlow id="ciFailed" name="failed" sourceRef="ciPassed" targetRef="migrateConsumer" jive:guard="No" />
+    <bpmn:sequenceFlow id="ciUntested" name="untested" sourceRef="ciPassed" targetRef="escalateJoin" jive:guard="Nothing proved it works" />
     <bpmn:sequenceFlow id="ciRefused" name="refused" sourceRef="ciPassed" targetRef="escalateJoin" jive:guard="Refused" />
 
     <bpmn:sequenceFlow id="fromMigrateConsumer" sourceRef="migrateConsumer" targetRef="migrationOutcome" />

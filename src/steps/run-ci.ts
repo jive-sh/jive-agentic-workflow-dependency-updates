@@ -5,7 +5,10 @@ import { CallRefused, endingUnlessOutage, refusedOutcome } from "../organization
 import type { DependencyUpdateFields } from "../task";
 import { CI_REPORT_FILE, ciMachine, jsonFile, MACHINES_RESOURCE, step } from "./shared";
 
-const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+/** The one conclusion that proves a check ran and passed. */
+const SUCCESS = "success";
+/** Conclusions that neither pass nor fail: a check that ran nothing, which proves nothing of the head. */
+const NOT_PROVING_CONCLUSIONS = new Set(["neutral", "skipped"]);
 
 /** Default interval between `repositories.checkRuns` polls while CI is still running. */
 export const DEFAULT_CI_POLL_INTERVAL_MS = 15_000;
@@ -22,7 +25,19 @@ export const ciPolling = {
   sleep: (ms: number): Effect.Effect<void> => Effect.sleep(ms),
 };
 
-/** Summarizes check runs against required check policy. Pure for direct unit testing. */
+/** The most characters of CI's summary the task's fields keep; `ci-report.json` lists every check. */
+export const MAX_CI_SUMMARY_LENGTH = 4000;
+
+const boundedSummary = (text: string): string => (text.length > MAX_CI_SUMMARY_LENGTH ? `${text.slice(0, MAX_CI_SUMMARY_LENGTH - 1)}…` : text);
+
+/**
+ * What a head's check runs say, against the required checks. Pure for direct unit testing.
+ * - `passed`: every check settled, at least one succeeded, none failed, and every required check succeeded.
+ * - `untested`: nothing failed and nothing is running, but nothing proves the head works: no check succeeded, or a
+ *   required check was skipped, neutral or never reported. A migration can't fix that, so a person looks.
+ * - Otherwise a check failed, or checks are still running.
+ * Skipped and neutral checks are listed in `notProving`, and never count as passing.
+ */
 export const summarizeCheckRuns = (input: {
   readonly runs: ReadonlyArray<CheckRun>;
   readonly requiredChecks: ReadonlyArray<string>;
@@ -31,6 +46,7 @@ export const summarizeCheckRuns = (input: {
   const failing: Array<string> = [];
   const pending: Array<string> = [];
   const passing: Array<string> = [];
+  const notProving: Array<string> = [];
 
   for (const run of input.runs) {
     if (run.status !== "completed") {
@@ -38,8 +54,10 @@ export const summarizeCheckRuns = (input: {
       continue;
     }
     const conclusion = Option.getOrElse(run.maybeConclusion, () => "unknown");
-    if (PASSING_CONCLUSIONS.has(conclusion)) {
+    if (conclusion === SUCCESS) {
       passing.push(run.name);
+    } else if (NOT_PROVING_CONCLUSIONS.has(conclusion)) {
+      notProving.push(`${run.name} (${conclusion})`);
     } else {
       const detail = Option.match(run.maybeTitle, {
         onNone: () => conclusion,
@@ -51,6 +69,8 @@ export const summarizeCheckRuns = (input: {
 
   const seenNames = new Set(input.runs.map((run) => run.name));
   const missingRequired = input.requiredChecks.filter((name) => !seenNames.has(name));
+  const succeeded = (run: CheckRun) => run.status === "completed" && Option.contains(run.maybeConclusion, SUCCESS);
+  const requiredUnproven = input.requiredChecks.filter((name) => input.runs.some((run) => run.name === name && run.status === "completed" && !succeeded(run)));
   const waitingForRegistration = input.requireCleanChecks && input.runs.length === 0;
   const settled = pending.length === 0 && !waitingForRegistration && missingRequired.length === 0;
 
@@ -67,14 +87,24 @@ export const summarizeCheckRuns = (input: {
   if (failing.length > 0) {
     reasons.push(`failing checks: ${failing.join(", ")}`);
   }
+  if (pending.length === 0 && failing.length === 0 && passing.length === 0 && !waitingForRegistration) {
+    reasons.push(input.runs.length === 0 ? "no check ran, so nothing proves the head works" : `no check succeeded: ${notProving.join(", ")} prove nothing`);
+  }
+  if (requiredUnproven.length > 0 && failing.length === 0) {
+    reasons.push(`required checks did not succeed: ${requiredUnproven.join(", ")}`);
+  }
 
+  const passed = reasons.length === 0;
   return {
-    passed: reasons.length === 0,
+    passed,
+    untested: !passed && pending.length === 0 && failing.length === 0,
     settled,
     passing,
+    notProving,
     failing,
     pending,
     missingRequired,
+    requiredUnproven,
     reasons,
   };
 };
@@ -82,8 +112,10 @@ export const summarizeCheckRuns = (input: {
 /**
  * Step 2 — Run CI: executes on the declared compute worker pool, polls `git-host` (`repositories.checkRuns`) on a
  * bounded schedule while checks are registering or in progress so pending builds do not prematurely trigger
- * `migrateConsumer`, increments explicit `ciRuns` on the task, and routes to `passed` ("Yes") or `failed` ("No") once
- * checks settle or the poll budget expires.
+ * `migrateConsumer`, increments explicit `ciRuns` on the task, and routes once checks settle or the poll budget expires:
+ * `passed` ("Yes") when a check succeeded and every required one did; `failed` ("No") when a check failed or checks never
+ * finished, for the migration agent; `untested` when nothing failed but nothing proved the head works (skipped, neutral or
+ * missing checks), for a person (`summarizeCheckRuns`).
  */
 export const runCi = step.code({
   ...Workflow.STEP_DEFAULTS,
@@ -93,7 +125,7 @@ export const runCi = step.code({
     description: "Poll CI check runs for the current PR head commit on a compute worker until settled and record results.",
     maybeQuestion: Option.some("Passed?"),
   }),
-  endStates: ["passed", "failed", "refused"],
+  endStates: ["passed", "failed", "untested", "refused"],
   maybeMachine: Option.some(ciMachine),
   access: { ...Workflow.NO_ACCESS, resources: [REPOSITORY_RESOURCE, MACHINES_RESOURCE], services: [Resources.Resources] },
   run: function* (input) {
@@ -159,9 +191,12 @@ const runCiRun = function* ({ fields }: StepInput<DependencyUpdateFields>) {
     timedOut,
     passed: !timedOut && summary.passed,
     passing: summary.passing,
+    notProving: summary.notProving,
     failing: summary.failing,
     pending: summary.pending,
     missingRequired: summary.missingRequired,
+    requiredUnproven: summary.requiredUnproven,
+    untested: summary.untested,
     reasons,
   };
 
@@ -177,7 +212,22 @@ const runCiRun = function* ({ fields }: StepInput<DependencyUpdateFields>) {
     );
   }
 
-  const failureSummary = reasons.join("; ");
+  const failureSummary = boundedSummary(reasons.join("; "));
+  if (summary.untested) {
+    // Nothing failed, so a migration has nothing to fix; nothing proved the head works, so it is never merged.
+    const reason = `Nothing proves PR #${fields.pullRequestNumber} works at ${fields.headCommit}: ${failureSummary}`;
+    return pipe(
+      Workflow.outcome("untested"),
+      Workflow.withFields({
+        ciRuns: nextCiRuns,
+        ciFailureSummary: Option.some(failureSummary),
+        escalationReason: Option.some(reason),
+      }),
+      Workflow.withFiles([jsonFile(CI_REPORT_FILE, report)]),
+      Workflow.withNote(`CI run #${nextCiRuns} proved nothing on ${fields.headCommit}: ${failureSummary}`),
+    );
+  }
+
   return pipe(
     Workflow.outcome("failed"),
     Workflow.withFields({
