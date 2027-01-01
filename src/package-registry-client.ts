@@ -1,5 +1,6 @@
-import { Resources } from "@jive-sh/workflow-platform";
+import type { Resources } from "@jive-sh/workflow-platform";
 import { Data, Effect, Schema } from "effect";
+import { callsWithOutages } from "./organization-calls";
 
 export const PACKAGE_REGISTRY_RESOURCE = "packageRegistry";
 
@@ -36,27 +37,32 @@ export type GetPackageAnswer = typeof GetPackageAnswer.Type;
  * TODO(jive-resource-provider-package-registry): when `packages.getVersion` / release tarball provenance lookup is
  * added to `jive-resource-provider-package-registry`, extend `verifyRelease` to verify the exact `releaseVersion`
  * dist-tag and provenance attestation in addition to `packages.get`.
+ *
+ * Its calls go through `callsWithOutages`, as the git-host operations' do.
  */
-export const makePackageRegistryClient = (resources: Resources.IResources) => ({
-  getPackage: (packageName: string) =>
-    Effect.flatMap(
-      Effect.gen(() =>
-        resources.call({
-          resource: PACKAGE_REGISTRY_RESOURCE,
-          module: "packages",
-          function: "get",
-          args: { id: packageName },
-        }),
-      ),
-      (raw) =>
-        Schema.decodeUnknownEffect(GetPackageAnswer)(raw).pipe(
-          Effect.mapError(
-            (cause) =>
-              new PackageRegistryOperationError({
-                operation: "packages.get",
-                detail: `invalid package registry answer: ${cause.message}`,
-              }),
-          ),
+export const makePackageRegistryClient = (resources: Resources.IResources) => {
+  const calls = callsWithOutages(resources);
+  return {
+    getPackage: (packageName: string) =>
+      Effect.flatMap(
+        Effect.gen(() =>
+          calls.call({
+            resource: PACKAGE_REGISTRY_RESOURCE,
+            module: "packages",
+            function: "get",
+            args: { id: packageName },
+          }),
         ),
-    ),
-});
+        (raw) =>
+          Schema.decodeUnknownEffect(GetPackageAnswer)(raw).pipe(
+            Effect.mapError(
+              (cause) =>
+                new PackageRegistryOperationError({
+                  operation: "packages.get",
+                  detail: `invalid package registry answer: ${cause.message}`,
+                }),
+            ),
+          ),
+      ),
+  };
+};

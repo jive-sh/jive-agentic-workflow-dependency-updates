@@ -1,6 +1,8 @@
-import { Resources, Workflow } from "@jive-sh/workflow-platform";
+import { Resources, type StepInput, Workflow } from "@jive-sh/workflow-platform";
 import { Effect, Option, pipe } from "effect";
 import { type CheckRun, makeGitHostOperations, REPOSITORY_RESOURCE } from "../git-host-operations";
+import { CallRefused, endingUnlessOutage, refusedOutcome } from "../organization-calls";
+import type { DependencyUpdateFields } from "../task";
 import { CI_REPORT_FILE, ciMachine, jsonFile, MACHINES_RESOURCE, step } from "./shared";
 
 const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
@@ -91,90 +93,98 @@ export const runCi = step.code({
     description: "Poll CI check runs for the current PR head commit on a compute worker until settled and record results.",
     maybeQuestion: Option.some("Passed?"),
   }),
-  endStates: ["passed", "failed"],
+  endStates: ["passed", "failed", "refused"],
   maybeMachine: Option.some(ciMachine),
   access: { ...Workflow.NO_ACCESS, resources: [REPOSITORY_RESOURCE, MACHINES_RESOURCE], services: [Resources.Resources] },
-  run: function* ({ fields }) {
-    const resources = yield* Resources.Resources;
-    const gitHost = makeGitHostOperations(resources);
-    const repoAnswer = yield* gitHost.repository.get();
-    const maybePin =
-      repoAnswer.status === "found"
-        ? Option.some({
-            repositoryImmutableId: repoAnswer.resource.immutableId,
-            ownerImmutableId: repoAnswer.resource.ownerImmutableId,
-          })
-        : Option.none();
+  run: function* (input) {
+    return yield* pipe(
+      Effect.gen(() => runCiRun(input)),
+      endingUnlessOutage(refusedOutcome),
+    );
+  },
+});
 
-    const maxPolls = Math.max(1, ciPolling.maxPolls());
-    const intervalMs = Math.max(0, ciPolling.intervalMs());
+/** What `runCi` does; anything but an outage that stops it ends it as `refused` (`endingUnlessOutage`). */
+const runCiRun = function* ({ fields }: StepInput<DependencyUpdateFields>) {
+  const resources = yield* Resources.Resources;
+  const gitHost = makeGitHostOperations(resources);
+  const repoAnswer = yield* gitHost.repository.get();
+  const maybePin =
+    repoAnswer.status === "found"
+      ? Option.some({
+          repositoryImmutableId: repoAnswer.resource.immutableId,
+          ownerImmutableId: repoAnswer.resource.ownerImmutableId,
+        })
+      : Option.none();
 
-    let pollsUsed = 0;
-    let checkStatus: "found" | "missing" = "missing";
-    let summary = summarizeCheckRuns({
-      runs: [],
+  const maxPolls = Math.max(1, ciPolling.maxPolls());
+  const intervalMs = Math.max(0, ciPolling.intervalMs());
+
+  let pollsUsed = 0;
+  let checkStatus: "found" | "missing" = "missing";
+  let summary = summarizeCheckRuns({
+    runs: [],
+    requiredChecks: fields.policy.requiredChecks,
+    requireCleanChecks: fields.policy.requireCleanChecks,
+  });
+
+  for (let poll = 1; poll <= maxPolls; poll += 1) {
+    pollsUsed = poll;
+    const answer = yield* gitHost.repository.checkRuns(fields.headCommit, maybePin);
+    if (answer.status === "refused") {
+      return yield* Effect.fail(new CallRefused({ call: "repositories.checkRuns", reason: answer.reason }));
+    }
+    checkStatus = answer.status;
+    const runs = answer.status === "found" ? answer.runs : [];
+    summary = summarizeCheckRuns({
+      runs,
       requiredChecks: fields.policy.requiredChecks,
       requireCleanChecks: fields.policy.requireCleanChecks,
     });
 
-    for (let poll = 1; poll <= maxPolls; poll += 1) {
-      pollsUsed = poll;
-      const answer = yield* gitHost.repository.checkRuns(fields.headCommit, maybePin);
-      if (answer.status === "refused") {
-        return yield* Effect.fail(new Error(`git-host refused repositories.checkRuns: ${answer.reason}`));
-      }
-      checkStatus = answer.status;
-      const runs = answer.status === "found" ? answer.runs : [];
-      summary = summarizeCheckRuns({
-        runs,
-        requiredChecks: fields.policy.requiredChecks,
-        requireCleanChecks: fields.policy.requireCleanChecks,
-      });
-
-      if (summary.settled) break;
-      if (poll < maxPolls) {
-        yield* ciPolling.sleep(intervalMs);
-      }
+    if (summary.settled) break;
+    if (poll < maxPolls) {
+      yield* ciPolling.sleep(intervalMs);
     }
+  }
 
-    const timedOut = !summary.settled;
-    const nextCiRuns = fields.ciRuns + 1;
-    const reasons = timedOut ? [`CI checks did not settle after ${pollsUsed} poll(s)`, ...summary.reasons] : summary.reasons;
-    const report = {
-      ciRunNumber: nextCiRuns,
-      headCommit: fields.headCommit,
-      checkStatus,
-      pollsUsed,
-      timedOut,
-      passed: !timedOut && summary.passed,
-      passing: summary.passing,
-      failing: summary.failing,
-      pending: summary.pending,
-      missingRequired: summary.missingRequired,
-      reasons,
-    };
+  const timedOut = !summary.settled;
+  const nextCiRuns = fields.ciRuns + 1;
+  const reasons = timedOut ? [`CI checks did not settle after ${pollsUsed} poll(s)`, ...summary.reasons] : summary.reasons;
+  const report = {
+    ciRunNumber: nextCiRuns,
+    headCommit: fields.headCommit,
+    checkStatus,
+    pollsUsed,
+    timedOut,
+    passed: !timedOut && summary.passed,
+    passing: summary.passing,
+    failing: summary.failing,
+    pending: summary.pending,
+    missingRequired: summary.missingRequired,
+    reasons,
+  };
 
-    if (!timedOut && summary.passed) {
-      return pipe(
-        Workflow.outcome("passed"),
-        Workflow.withFields({
-          ciRuns: nextCiRuns,
-          ciFailureSummary: Option.none(),
-        }),
-        Workflow.withFiles([jsonFile(CI_REPORT_FILE, report)]),
-        Workflow.withNote(`CI run #${nextCiRuns} passed on ${fields.headCommit} (${summary.passing.length} check(s), ${pollsUsed} poll(s))`),
-      );
-    }
-
-    const failureSummary = reasons.join("; ");
+  if (!timedOut && summary.passed) {
     return pipe(
-      Workflow.outcome("failed"),
+      Workflow.outcome("passed"),
       Workflow.withFields({
         ciRuns: nextCiRuns,
-        ciFailureSummary: Option.some(failureSummary),
+        ciFailureSummary: Option.none(),
       }),
       Workflow.withFiles([jsonFile(CI_REPORT_FILE, report)]),
-      Workflow.withNote(`CI run #${nextCiRuns} failed on ${fields.headCommit}: ${failureSummary}`),
+      Workflow.withNote(`CI run #${nextCiRuns} passed on ${fields.headCommit} (${summary.passing.length} check(s), ${pollsUsed} poll(s))`),
     );
-  },
-});
+  }
+
+  const failureSummary = reasons.join("; ");
+  return pipe(
+    Workflow.outcome("failed"),
+    Workflow.withFields({
+      ciRuns: nextCiRuns,
+      ciFailureSummary: Option.some(failureSummary),
+    }),
+    Workflow.withFiles([jsonFile(CI_REPORT_FILE, report)]),
+    Workflow.withNote(`CI run #${nextCiRuns} failed on ${fields.headCommit}: ${failureSummary}`),
+  );
+};

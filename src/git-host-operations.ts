@@ -1,6 +1,7 @@
-import { Resources } from "@jive-sh/workflow-platform";
+import type { Resources } from "@jive-sh/workflow-platform";
 import { Data, Effect, Option, Record, Schema } from "effect";
 import { gitHost, gitHostClient, gitHostPullRequestClient, type CheckRun, type PullRequestFile } from "jive-resource-provider-git-host";
+import { callsWithOutages } from "./organization-calls";
 
 export type { CheckRun, PullRequestFile };
 
@@ -44,11 +45,13 @@ export type ListPullRequestsAnswer = typeof ListPullRequestsAnswer.Type;
 
 /**
  * Typed git-host operations built directly on `gitHostClient` and `gitHostPullRequestClient` from
- * `jive-resource-provider-git-host@0.6.0`.
+ * `jive-resource-provider-git-host@0.6.0`. Every call goes through `callsWithOutages`, so one that got no answer fails as
+ * `OutsideServiceUnavailable` and one the organization refused fails as `ResourceCallRefused`.
  */
 export const makeGitHostOperations = (resources: Resources.IResources) => {
-  const repository = gitHostClient(resources, REPOSITORY_RESOURCE);
-  const pullRequest = gitHostPullRequestClient(resources, PULL_REQUESTS_RESOURCE);
+  const calls = callsWithOutages(resources);
+  const repository = gitHostClient(calls, REPOSITORY_RESOURCE);
+  const pullRequest = gitHostPullRequestClient(calls, PULL_REQUESTS_RESOURCE);
   const pullRequestModule = gitHost.resourceTypes.pullRequest.module;
 
   return {
@@ -60,7 +63,7 @@ export const makeGitHostOperations = (resources: Resources.IResources) => {
     listPullRequests: (input: { readonly organization: string; readonly repository: string; readonly maybeHead: Option.Option<string> }) =>
       Effect.flatMap(
         Effect.gen(() =>
-          resources.call({
+          calls.call({
             resource: PULL_REQUESTS_RESOURCE,
             module: pullRequestModule,
             function: "list",
@@ -85,3 +88,6 @@ export const makeGitHostOperations = (resources: Resources.IResources) => {
       ),
   };
 };
+
+/** The git-host operations a step makes through `makeGitHostOperations`. */
+export type GitHostOperations = ReturnType<typeof makeGitHostOperations>;
