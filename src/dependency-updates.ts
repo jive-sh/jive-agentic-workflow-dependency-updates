@@ -33,13 +33,18 @@ export const modelGroups = {
 
 /**
  * Workflow settings; the BPMN flow lives in `workflows/dependency-updates.bpmn`.
- * Terminal end states:
- * - `adopted`: PR passed invariants and CI, merged under policy, release verified, and downstream adoption tracked.
- * - `escalated`: PR violated an invariant or exhausted its explicit task retry budget and was explained to Alex.
+ * Terminal end states, each shown in words on the workflow's page ("Release unknown"):
+ * - `adopted`: merged, the release proven published, and every listed consumer proven to use it (or none listed).
+ * - `nothingToRelease`: merged; the repository publishes no package, so there is no release or adoption to check.
+ * - `releaseUnknown`: merged, but nothing proves the release is published. Until the package registry reports versions,
+ *   every release of a publishing repository ends here, on purpose.
+ * - `adoptionPending`: the release is proven, but consumers still had open update pull requests when the wait ended.
+ * - `adoptionUnknown`: the release is proven, but whether consumers took it can't be known.
+ * - `escalated`: PR violated an invariant, exhausted its explicit task retry budget, or a step was refused, and was explained to Alex.
  */
 export const dependencyUpdates = {
   task: dependencyUpdateTask,
-  endStates: ["adopted", "escalated"],
+  endStates: ["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated"],
   budgets: { agents: 1, cpu: 1 },
   resources,
   modelGroups,

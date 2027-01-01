@@ -3,13 +3,16 @@
      consumer migration agent and route through an explicit task-data Retry budget available? step/decision (with no
      hardcoded platform retry limits), passing PRs merge under repository policy (escalating cleanly on conflict or
      policy refusal), verify the release, and track downstream adoption. A step whose call the organization or a
-     connector refuses ends as refused and escalates, since a refusal doesn't change by itself. -->
+     connector refuses ends as refused and escalates, since a refusal doesn't change by itself. The release and adoption
+     checks end only where they have proof: a repository that publishes nothing, a release nothing proves, consumers
+     still updating and consumers that can't be known each have an end of their own. Consumers still updating are
+     checked again, with a wait between checks and an end to the waiting. -->
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                   xmlns:jive="https://jive.sh/schema/workflow/1"
                   id="dependencyUpdatesDefinitions" targetNamespace="https://jive.sh/workflows">
   <bpmn:message id="renovatePullRequestMessage" name="Renovate opens PR" />
   <bpmn:process id="dependencyUpdates" name="Dependency updates" isExecutable="true" jive:export="dependencyUpdates" jive:module="./src/dependency-updates.ts">
-    <bpmn:documentation>Evaluates Renovate dependency update pull requests against repository invariants, runs CI, invokes a consumer migration agent on failure within an explicit task-level retry budget, merges passing updates under repository policy, verifies releases, and tracks downstream adoption.</bpmn:documentation>
+    <bpmn:documentation>Evaluates Renovate dependency update pull requests against repository invariants, runs CI, invokes a consumer migration agent on failure within an explicit task-level retry budget, merges passing updates under repository policy, then says what is proven of the release and of its adoption downstream, and what is not yet or can't be known.</bpmn:documentation>
 
     <bpmn:startEvent id="renovateOpensPr" name="Renovate opens PR" jive:kind="task" jive:schema="dependencyUpdateTask" jive:resource="repository" jive:eventTypes="pull_request.opened pull_request.synchronize">
       <bpmn:outgoing>toEvaluateDependencyChange</bpmn:outgoing>
@@ -97,27 +100,55 @@
       <bpmn:incoming>toVerifyRelease</bpmn:incoming>
       <bpmn:outgoing>fromVerifyRelease</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:exclusiveGateway id="releaseOutcome" name="Release verified?" jive:ends="verifyRelease">
+    <bpmn:exclusiveGateway id="releaseOutcome" name="Release proven?" jive:ends="verifyRelease">
       <bpmn:incoming>fromVerifyRelease</bpmn:incoming>
       <bpmn:outgoing>toTrackDownstreamAdoption</bpmn:outgoing>
+      <bpmn:outgoing>releaseNothingToRelease</bpmn:outgoing>
+      <bpmn:outgoing>releaseUnknown</bpmn:outgoing>
       <bpmn:outgoing>releaseRefused</bpmn:outgoing>
     </bpmn:exclusiveGateway>
 
-    <bpmn:serviceTask id="trackDownstreamAdoption" name="Track downstream adoption" jive:kind="code" jive:export="trackDownstreamAdoption">
+    <bpmn:exclusiveGateway id="trackDownstreamAdoptionJoin">
       <bpmn:incoming>toTrackDownstreamAdoption</bpmn:incoming>
+      <bpmn:incoming>adoptionPending</bpmn:incoming>
+      <bpmn:outgoing>toTrackDownstreamAdoptionStep</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="trackDownstreamAdoption" name="Track downstream adoption" jive:kind="code" jive:export="trackDownstreamAdoption">
+      <bpmn:incoming>toTrackDownstreamAdoptionStep</bpmn:incoming>
       <bpmn:outgoing>fromTrackDownstreamAdoption</bpmn:outgoing>
     </bpmn:serviceTask>
-    <bpmn:exclusiveGateway id="adoptionOutcome" name="Adoption tracked?" jive:ends="trackDownstreamAdoption">
+    <bpmn:exclusiveGateway id="adoptionOutcome" name="Adoption proven?" jive:ends="trackDownstreamAdoption">
       <bpmn:incoming>fromTrackDownstreamAdoption</bpmn:incoming>
       <bpmn:outgoing>toAdopted</bpmn:outgoing>
+      <bpmn:outgoing>adoptionPending</bpmn:outgoing>
+      <bpmn:outgoing>adoptionStillPending</bpmn:outgoing>
+      <bpmn:outgoing>adoptionUnknown</bpmn:outgoing>
       <bpmn:outgoing>adoptionRefused</bpmn:outgoing>
     </bpmn:exclusiveGateway>
 
     <bpmn:endEvent id="endEscalated" name="escalated" jive:end="escalated">
+      <bpmn:documentation>A person has to look: the pull request broke an invariant, used up its retry budget, or a call was refused. The explanation is on the pull request.</bpmn:documentation>
       <bpmn:incoming>toEscalated</bpmn:incoming>
     </bpmn:endEvent>
     <bpmn:endEvent id="endAdopted" name="adopted" jive:end="adopted">
+      <bpmn:documentation>Merged, the release is proven published, and every listed consumer is proven to use it, or none is listed.</bpmn:documentation>
       <bpmn:incoming>toAdopted</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="endNothingToRelease" name="nothing to release" jive:end="nothingToRelease">
+      <bpmn:documentation>Merged. The repository publishes no package, so there is no release and no adoption to check.</bpmn:documentation>
+      <bpmn:incoming>releaseNothingToRelease</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="endReleaseUnknown" name="release unknown" jive:end="releaseUnknown">
+      <bpmn:documentation>Merged, but nothing proves the new version is published. Until the package registry reports versions, every release ends here, on purpose.</bpmn:documentation>
+      <bpmn:incoming>releaseUnknown</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="endAdoptionPending" name="adoption pending" jive:end="adoptionPending">
+      <bpmn:documentation>The release is proven, but consumers still had open update pull requests when the wait for them ended.</bpmn:documentation>
+      <bpmn:incoming>adoptionStillPending</bpmn:incoming>
+    </bpmn:endEvent>
+    <bpmn:endEvent id="endAdoptionUnknown" name="adoption unknown" jive:end="adoptionUnknown">
+      <bpmn:documentation>The release is proven, but whether consumers took it can't be known: no list of consumers, a consumer that can't be reached, or one with no evidence either way.</bpmn:documentation>
+      <bpmn:incoming>adoptionUnknown</bpmn:incoming>
     </bpmn:endEvent>
 
     <bpmn:sequenceFlow id="toEvaluateDependencyChange" sourceRef="renovateOpensPr" targetRef="evaluateDependencyChange" />
@@ -149,10 +180,16 @@
     <bpmn:sequenceFlow id="mergeRefused" name="refused" sourceRef="mergeOutcome" targetRef="escalateJoin" jive:guard="Refused" />
 
     <bpmn:sequenceFlow id="fromVerifyRelease" sourceRef="verifyRelease" targetRef="releaseOutcome" />
-    <bpmn:sequenceFlow id="toTrackDownstreamAdoption" name="verified" sourceRef="releaseOutcome" targetRef="trackDownstreamAdoption" jive:guard="Release verified" />
+    <bpmn:sequenceFlow id="toTrackDownstreamAdoption" name="verified" sourceRef="releaseOutcome" targetRef="trackDownstreamAdoptionJoin" jive:guard="Release proven" />
+    <bpmn:sequenceFlow id="releaseNothingToRelease" name="nothingToRelease" sourceRef="releaseOutcome" targetRef="endNothingToRelease" jive:guard="Nothing to release" />
+    <bpmn:sequenceFlow id="releaseUnknown" name="unknown" sourceRef="releaseOutcome" targetRef="endReleaseUnknown" jive:guard="Release can't be proven" />
     <bpmn:sequenceFlow id="releaseRefused" name="refused" sourceRef="releaseOutcome" targetRef="escalateJoin" jive:guard="Refused" />
+    <bpmn:sequenceFlow id="toTrackDownstreamAdoptionStep" sourceRef="trackDownstreamAdoptionJoin" targetRef="trackDownstreamAdoption" />
     <bpmn:sequenceFlow id="fromTrackDownstreamAdoption" sourceRef="trackDownstreamAdoption" targetRef="adoptionOutcome" />
-    <bpmn:sequenceFlow id="toAdopted" name="adopted" sourceRef="adoptionOutcome" targetRef="endAdopted" jive:guard="Downstream adoption tracked" />
+    <bpmn:sequenceFlow id="toAdopted" name="adopted" sourceRef="adoptionOutcome" targetRef="endAdopted" jive:guard="Adoption proven" />
+    <bpmn:sequenceFlow id="adoptionPending" name="pending" sourceRef="adoptionOutcome" targetRef="trackDownstreamAdoptionJoin" jive:guard="Consumers still updating: check again later" />
+    <bpmn:sequenceFlow id="adoptionStillPending" name="stillPending" sourceRef="adoptionOutcome" targetRef="endAdoptionPending" jive:guard="Still updating when the wait ended" />
+    <bpmn:sequenceFlow id="adoptionUnknown" name="unknown" sourceRef="adoptionOutcome" targetRef="endAdoptionUnknown" jive:guard="Adoption can't be known" />
     <bpmn:sequenceFlow id="adoptionRefused" name="refused" sourceRef="adoptionOutcome" targetRef="escalateJoin" jive:guard="Refused" />
   </bpmn:process>
 </bpmn:definitions>

@@ -1,4 +1,7 @@
 export {
+  AdoptionCheck,
+  AdoptionWait,
+  DEFAULT_ADOPTION_WAIT,
   DEFAULT_ALLOWED_DEPENDENCY_FILES,
   DEFAULT_ALLOWED_PR_AUTHORS,
   DEFAULT_ALLOWED_REGISTRIES,
@@ -7,6 +10,7 @@ export {
   DEFAULT_RETRY_BUDGET,
   dependencyUpdateTask,
   MergeMethod,
+  ReleaseCheck,
   RepositoryPolicy,
   UpdateType,
   type DependencyUpdateEncoded,
@@ -36,4 +40,4 @@ export { checkRetryBudget } from "./steps/check-retry-budget";
 export { explainAndEscalate, formatEscalationBody } from "./steps/explain-and-escalate";
 export { mergeUnderPolicy } from "./steps/merge-under-policy";
 export { verifyRelease } from "./steps/verify-release";
-export { trackDownstreamAdoption } from "./steps/track-downstream-adoption";
+export { DOWNSTREAM_REPOSITORIES_SERVICE, trackDownstreamAdoption } from "./steps/track-downstream-adoption";
