@@ -270,6 +270,43 @@ export const fileVersionsOf = (input: {
   return { versions, problems };
 };
 
+/**
+ * Each dependency file's text at the pull request's base and after a migration not yet committed on the head whose tree is
+ * `headFiles`: the readable files the pull request already changes (`selection`), read as `fileVersionsOf` reads them, with
+ * the migration's text at the head end where it writes or deletes one, and each other package.json or bun.lock it writes
+ * or deletes, whose base is its text at the head. Another dependency file it changes (`isDependencyFile`) can't be read,
+ * so what it changes isn't known. Pure.
+ */
+export const fileVersionsAfterChanges = (input: {
+  readonly selection: DependencyFileSelection;
+  readonly headFiles: ReadonlyMap<string, Uint8Array>;
+  readonly writes: ReadonlyArray<{ readonly path: string; readonly bytes: Uint8Array }>;
+  readonly deletions: ReadonlyArray<{ readonly path: string }>;
+  readonly isDependencyFile: (path: string) => boolean;
+}): { readonly versions: ReadonlyArray<DependencyFileVersions>; readonly problems: ReadonlyArray<string> } => {
+  const decoder = new TextDecoder();
+  const changed = new Map<string, Option.Option<string>>([
+    ...input.writes.map(({ path, bytes }) => [path, Option.some(decoder.decode(bytes))] as const),
+    ...input.deletions.map(({ path }) => [path, Option.none<string>()] as const),
+  ]);
+  const atHead = fileVersionsOf({ readable: input.selection.readable, headFiles: input.headFiles });
+  const listed = new Set(input.selection.readable.map((file) => file.path));
+  const versions = atHead.versions.map((file) =>
+    Option.match(Option.fromUndefinedOr(changed.get(file.path)), { onNone: () => file, onSome: (maybeAfter) => ({ ...file, maybeAfter }) }),
+  );
+  const problems = [...atHead.problems];
+  for (const [path, maybeAfter] of changed) {
+    if (listed.has(path)) continue;
+    if (Option.isSome(kindOf(path))) {
+      const maybeBefore = Option.map(Option.fromUndefinedOr(input.headFiles.get(path)), (bytes) => decoder.decode(bytes));
+      versions.push({ path, maybeBefore, maybeAfter });
+    } else if (input.isDependencyFile(path)) {
+      problems.push(`${bounded(path)} changed, and the workflow reads only package.json and bun.lock, so what it changes isn't known`);
+    }
+  }
+  return { versions, problems };
+};
+
 /** How a manifest's reference resolves: the package it names, where it comes from, and the version its order is read from. */
 interface ResolvedReference {
   readonly maybeName: Option.Option<string>;

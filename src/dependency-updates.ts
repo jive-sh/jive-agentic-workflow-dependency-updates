@@ -1,6 +1,9 @@
 import type { ModelGroups, ResourceDeclaration } from "@jive-sh/workflow-platform";
 import { dependencyUpdateTask } from "./task";
 
+/** The workflow's name, as its diagram exports it: the workflow whose tasks `evaluateDependencyChange` reads. */
+export const DEPENDENCY_UPDATES_WORKFLOW = "dependencyUpdates";
+
 const inference = { provider: "agentic", type: "generative-inference", permissions: ["generate"] } as const satisfies ResourceDeclaration;
 
 /**
@@ -41,10 +44,12 @@ export const modelGroups = {
  * - `adoptionPending`: the release is proven, but consumers still had open update pull requests when the wait ended.
  * - `adoptionUnknown`: the release is proven, but whether consumers took it can't be known.
  * - `escalated`: PR violated an invariant, exhausted its explicit task retry budget, or a step was refused, and was explained to Alex.
+ * - `anotherTasksRepair`: the head that started the task is a repair commit another task of this workflow made on the pull
+ *   request, which that task checks; this one ends with no check and no comment.
  */
 export const dependencyUpdates = {
   task: dependencyUpdateTask,
-  endStates: ["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated"],
+  endStates: ["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated", "anotherTasksRepair"],
   budgets: { agents: 1, cpu: 1 },
   resources,
   modelGroups,

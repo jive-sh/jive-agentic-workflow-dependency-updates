@@ -104,6 +104,17 @@ export type AdoptionWait = typeof AdoptionWait.Type;
 /** Check every 6 hours, for at most 7 days. An organization sets its own through the event mapper's `adoptionWait`. */
 export const DEFAULT_ADOPTION_WAIT: AdoptionWait = { checkEveryHours: 6, giveUpAfterDays: 7 };
 
+/** A commit `migrateConsumer` made on the pull request's branch: the head it was made on, and when it was recorded, in unix milliseconds. */
+export const RepairCommit = Schema.Struct({ commit: Schema.NonEmptyString, onHead: Schema.NonEmptyString, recordedAt: NonNegativeInt });
+export type RepairCommit = typeof RepairCommit.Type;
+
+/**
+ * What the task's own repair commits left at one path that is no dependency file: the SHA-256 of the bytes they wrote, in
+ * hex, or none where they deleted it.
+ */
+export const RepairedSourceFile = Schema.Struct({ path: Schema.NonEmptyString, sha256: Schema.OptionFromOptionalKey(Schema.NonEmptyString) });
+export type RepairedSourceFile = typeof RepairedSourceFile.Type;
+
 /**
  * One Renovate dependency update pull request tracked from evaluation through either escalation or release + downstream
  * adoption. Retry tracking (`migrationAttempts`, `ciRuns`, `retryBudget`) lives explicitly on the task so the BPMN
@@ -139,6 +150,10 @@ export const dependencyUpdateTask = TaskSchema.makeWithFiles({
     anomalies: Schema.Array(Schema.NonEmptyString).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
     /** Explicit count of consumer migration commits applied so far by `migrateConsumer`. */
     migrationAttempts: NonNegativeInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
+    /** The commits `migrateConsumer` made on the pull request's branch for this task, oldest first: only these heads are its own. */
+    repairCommits: Schema.Array(RepairCommit).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+    /** What those commits left at each path that is no dependency file: the only such changes `evaluateDependencyChange` allows. */
+    repairedSourceFiles: Schema.Array(RepairedSourceFile).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
     /** Explicit count of CI evaluations performed so far by `runCi`. */
     ciRuns: NonNegativeInt.pipe(Schema.withDecodingDefaultKey(Effect.succeed(0))),
     /** Explicit maximum number of migration + CI retry cycles allowed before escalating. */

@@ -61,6 +61,10 @@ export const readOptionalTaskFile = function* (input: { readonly files: Readonly
   return Option.some(new TextDecoder().decode(bytes));
 };
 
+/** The first `most` of `items`, the last of them saying how many more `file` lists. Pure. */
+export const keptOf = (items: ReadonlyArray<string>, most: number, what: string, file: string): ReadonlyArray<string> =>
+  items.length <= most ? items : [...items.slice(0, most - 1), `and ${items.length - most + 1} more ${what}, listed in ${file}`];
+
 /** Parses a `owner/name` repository slug into its two non-empty segments. */
 export const splitRepositorySlug = (slug: string): Option.Option<{ readonly organization: string; readonly repository: string }> => {
   const parts = slug.split("/");
