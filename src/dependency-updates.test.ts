@@ -8,6 +8,7 @@ import {
   MAX_FIELDS_BYTES,
   problemsOf,
   Resources,
+  Tasks,
   type TaskFile,
   type TaskNote,
 } from "@jive-sh/workflow-platform";
@@ -20,7 +21,7 @@ import {
   WorkflowPlatformClient,
   workOnce,
 } from "@jive-sh/workflow-platform/worker/index.ts";
-import { Array as Arr, Cause, Effect, Exit, Formatter, Option, pipe, Result, Schema } from "effect";
+import { Array as Arr, Cause, Effect, Equal, Exit, Formatter, Option, pipe, Result, Schema } from "effect";
 import { TestClock } from "effect/testing";
 import { FetchHttpClient } from "effect/http";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
@@ -45,6 +46,7 @@ import {
   DEFAULT_ALLOWED_PR_AUTHORS,
   DEFAULT_REPOSITORY_POLICY,
   DEFAULT_RETRY_BUDGET,
+  DEPENDENCY_UPDATES_WORKFLOW,
   dependencyUpdates,
   dependencyUpdateTask,
   DOWNSTREAM_REPOSITORIES_SERVICE,
@@ -53,6 +55,7 @@ import {
   evaluateRetryBudget,
   explainAndEscalate,
   isAllowedDependencyFile,
+  mapPullRequestEvent,
   mergeUnderPolicy,
   migrateConsumer,
   parseSemver,
@@ -64,6 +67,7 @@ import {
 } from "./index";
 import { titleDisagreements, versionAgrees } from "./invariants";
 import { findMigrationRefusals } from "./migration-paths";
+import { MAX_REPAIR_RECORD_BYTES, REPAIRING_PLACES, repairedPathsOf, sha256Of } from "./repairs";
 
 afterEach(() => mock.restore());
 
@@ -316,11 +320,13 @@ const NO_FAILURES: ResourceFailures = { outageOnceFor: [], refused: [] };
 
 /**
  * Resources answering from `handler`. The first call of each of `outageOnceFor` (`module.function`) gets no answer instead
- * (`ResourceCallFailed`), as when the organization or its connector is down, and each of `refused` is refused.
+ * (`ResourceCallFailed`), as when the organization or its connector is down, and each of `refused` is refused. The first call
+ * of each of `answerLostOnceFor` is answered by `handler`, so what it asks is done, but its answer never comes back.
  */
 const makeFakeResources = (
   handler: (call: RecordedResourceCall) => unknown,
   failures: ResourceFailures = NO_FAILURES,
+  answerLostOnceFor: ReadonlyArray<string> = [],
 ): { readonly service: Resources.IResources; readonly calls: Array<RecordedResourceCall>; readonly outages: Array<string> } => {
   const calls: Array<RecordedResourceCall> = [];
   const outages: Array<string> = [];
@@ -337,7 +343,12 @@ const makeFakeResources = (
           new Resources.ResourceCallRefused({ resource: input.resource, call: key, refusal: { tag: "WorkerRequestTooLarge", message: "over the cap" } }),
         );
       }
-      return handler(input);
+      const answer = handler(input);
+      if (answerLostOnceFor.includes(key) && !outages.includes(key)) {
+        outages.push(key);
+        return yield* Effect.fail(new Resources.ResourceCallFailed({ resource: input.resource, call: key, cause: "the answer never came back" }));
+      }
+      return answer;
     },
   };
   return { service, calls, outages };
@@ -388,23 +399,39 @@ const outageOf = (cause: Cause.Cause<unknown>) =>
     Schema.decodeUnknownOption(Schema.Struct({ _tag: Schema.Literal("OutsideServiceUnavailable"), service: Schema.String, reason: Schema.String }))(error),
   );
 
+/** The id a step's run is given as its task's, unless a test names another. */
+const TASK_ID = "task-42";
+
+/** `Tasks` finding the tasks `found` gives for each search, whatever it asks. */
+const tasksFinding = (found: () => ReadonlyArray<Tasks.FoundTask>): Tasks.ITasks => ({
+  find: function* () {
+    return found();
+  },
+});
+
+/** `Tasks` finding no task: the pull request has no other task. */
+const NO_OTHER_TASKS = tasksFinding(() => []);
+
 /** Runs one compiled step on `fields` as a worker would, with the fakes a test gives it; its exit, as the worker reads it. */
-const runStepExit = <S extends keyof typeof packageWorkflows.dependencyUpdates.runnableSteps>(input: {
-  readonly stepName: S;
-  readonly fields: DependencyUpdateFields;
-  readonly files: ReadonlyArray<TaskFile>;
-  readonly notes: ReadonlyArray<TaskNote>;
-  readonly resources: Resources.IResources;
-  readonly fileStore: FileStore.IFileStore;
-  readonly agentRunner: AgentRunner.IAgentRunner;
-  readonly fetch: typeof globalThis.fetch;
-}) => {
+const runStepExit = <S extends keyof typeof packageWorkflows.dependencyUpdates.runnableSteps>(
+  input: {
+    readonly stepName: S;
+    readonly fields: DependencyUpdateFields;
+    readonly files: ReadonlyArray<TaskFile>;
+    readonly notes: ReadonlyArray<TaskNote>;
+    readonly resources: Resources.IResources;
+    readonly fileStore: FileStore.IFileStore;
+    readonly agentRunner: AgentRunner.IAgentRunner;
+    readonly fetch: typeof globalThis.fetch;
+  },
+  run: { readonly taskId: string; readonly tasks: Tasks.ITasks } = { taskId: TASK_ID, tasks: NO_OTHER_TASKS },
+) => {
   const runnable = Option.getOrThrow(Option.fromUndefinedOr(packageWorkflows.dependencyUpdates.runnableSteps[input.stepName]));
   return Effect.runPromiseExit(
     pipe(
       Effect.gen(() =>
         runnable.run({
-          taskId: "task-42",
+          taskId: run.taskId,
           maybeModelChoice: Option.none(),
           fields: input.fields,
           files: input.files,
@@ -418,6 +445,7 @@ const runStepExit = <S extends keyof typeof packageWorkflows.dependencyUpdates.r
       Effect.provideService(Resources.Resources, input.resources),
       Effect.provideService(FileStore.FileStore, input.fileStore),
       Effect.provideService(AgentRunner.AgentRunner, input.agentRunner),
+      Effect.provideService(Tasks.Tasks, run.tasks),
       Effect.provideService(FetchHttpClient.Fetch, input.fetch),
     ),
   );
@@ -437,8 +465,9 @@ const runStep = async <S extends keyof typeof packageWorkflows.dependencyUpdates
   readonly fileMap: Map<string, Uint8Array>;
   readonly agentRunner: AgentRunner.IAgentRunner;
   readonly fetch: typeof globalThis.fetch;
+  readonly run: { readonly taskId: string; readonly tasks: Tasks.ITasks };
 }) => {
-  const exit = await runStepExit(input);
+  const exit = await runStepExit(input, input.run);
   if (Exit.isFailure(exit)) {
     const maybeOutage = outageOf(exit.cause);
     if (Option.isSome(maybeOutage)) return { _tag: "Outage" as const, outage: maybeOutage.value };
@@ -469,6 +498,134 @@ const runStep = async <S extends keyof typeof packageWorkflows.dependencyUpdates
   return { _tag: "Ran" as const, outcome, fields: nextFields, files: nextFiles, notes: nextNotes };
 };
 
+/** The address the fake git host issues for the tree at `commit`, as `ARCHIVE_URL` is for the first head. */
+const archiveUrlOf = (commit: string) => `https://codeload.example/jive-sh/example-consumer/tar.gz/${commit}?token=${ARCHIVE_SECRET}`;
+
+/** A tree of files by path. */
+type Tree = Readonly<Record<string, string>>;
+
+const decodeCommitted = Schema.decodeUnknownOption(Schema.Struct({ status: Schema.Literal("committed"), commit: Schema.String }));
+const decodeCommitArguments = Schema.decodeUnknownOption(
+  Schema.Struct({
+    expectedHead: Schema.String,
+    files: Schema.Array(Schema.Struct({ path: Schema.String, contents: Schema.String })),
+    deletions: Schema.Array(Schema.Struct({ path: Schema.String })),
+  }),
+);
+const decodeRef = Schema.decodeUnknownOption(Schema.Struct({ ref: Schema.String }));
+const decodeFoundPullRequest = Schema.decodeUnknownOption(
+  Schema.Struct({ status: Schema.Literal("found"), resource: Schema.Record(Schema.String, Schema.Unknown) }),
+);
+/** A list of a pull request's files as the git host answers it, with what the simulation reads of each. */
+const FoundFile = Schema.Struct({ path: Schema.String, status: Schema.String, patch: Schema.OptionFromNullOr(Schema.String) });
+const FoundFiles = Schema.Struct({ status: Schema.Literal("found"), files: Schema.Array(FoundFile) });
+const decodeFoundFiles = Schema.decodeUnknownOption(FoundFiles);
+
+/** `tree` with a commit's files written, their contents base64 as `repositories.commitSource` sends them, and its deletions made. */
+const treeAfterCommit = (
+  tree: Tree,
+  commit: { readonly files: ReadonlyArray<{ readonly path: string; readonly contents: string }>; readonly deletions: ReadonlyArray<{ readonly path: string }> },
+): Tree => {
+  const next = new Map(Object.entries(tree));
+  for (const { path, contents } of commit.files) next.set(path, Buffer.from(contents, "base64").toString("utf8"));
+  for (const { path } of commit.deletions) next.delete(path);
+  return Object.fromEntries(next);
+};
+
+/** Each path whose text differs between `base` and `head`, as the pull request from one to the other changes it, with its real diff. */
+const changedFilesBetween = (trees: PrTrees): ReadonlyArray<PrFileSpec> => {
+  const textOf = (tree: Tree, path: string) => Option.fromUndefinedOr(tree[path]);
+  const paths = Arr.dedupe([...Object.keys(trees.base), ...Object.keys(trees.head)]);
+  return changedFilesOf(
+    paths.filter((path) => !Equal.equals(textOf(trees.base, path), textOf(trees.head, path))),
+    trees,
+  );
+};
+
+/**
+ * A git host that moves the pull request's head to each commit `repositories.commitSource` makes, as a real one does.
+ * `handler` answers every call, for the head `headTree` is the tree of. Once a commit landed, the pull request's head is
+ * that commit, its files are what the pull request changes from its base to that commit's tree, and the tree is served at
+ * its own address. The base is read back from `handler`'s own list of files, each diff undone on `headTree`. When
+ * `pushAfterRepair` is given, someone else pushes it on top of the first commit as soon as that commit lands.
+ */
+const makeMovingHost = (input: {
+  readonly handler: (call: RecordedResourceCall) => unknown;
+  readonly headTree: Tree;
+  readonly pushAfterRepair: Option.Option<{ readonly commit: string; readonly files: Tree }>;
+}) => {
+  const trees = new Map<string, Tree>();
+  let maybeHead: Option.Option<string> = Option.none();
+  let maybePush = input.pushAfterRepair;
+  const treeOf = (commit: string): Tree => Option.getOrElse(Option.fromUndefinedOr(trees.get(commit)), () => input.headTree);
+  /** The pull request's base, read from `handler`'s files: each file's text before its diff. */
+  const baseOf = (files: ReadonlyArray<typeof FoundFile.Type>): Tree => {
+    const base = new Map(Object.entries(input.headTree));
+    for (const file of files) {
+      const after = Option.getOrElse(Option.fromUndefinedOr(input.headTree[file.path]), () => "");
+      const before = Option.match(file.patch, { onNone: () => Result.succeed(after), onSome: (patch) => textBeforePatch({ after, patch }) });
+      if (file.status === "added") base.delete(file.path);
+      else if (Result.isSuccess(before)) base.set(file.path, before.success);
+    }
+    return Object.fromEntries(base);
+  };
+  const handle = (call: RecordedResourceCall): unknown => {
+    const key = callKey(call);
+    if (key === "repositories.archiveLink") {
+      const maybeServed = Option.filter(
+        Option.map(decodeRef(call.args), ({ ref }) => ref),
+        (ref) => trees.has(ref),
+      );
+      return Option.match(maybeServed, { onNone: () => issuedArchiveLink, onSome: (ref) => ({ ...issuedArchiveLink, url: archiveUrlOf(ref) }) });
+    }
+    const answer = input.handler(call);
+    if (key === "repositories.commitSource") {
+      const maybeLanded = Option.all({ committed: decodeCommitted(answer), commit: decodeCommitArguments(call.args) });
+      if (Option.isSome(maybeLanded)) {
+        const landed = treeAfterCommit(treeOf(maybeLanded.value.commit.expectedHead), maybeLanded.value.commit);
+        trees.set(maybeLanded.value.committed.commit, landed);
+        maybeHead = Option.some(maybeLanded.value.committed.commit);
+        for (const push of Option.toArray(maybePush)) {
+          trees.set(push.commit, { ...landed, ...push.files });
+          maybeHead = Option.some(push.commit);
+          maybePush = Option.none();
+        }
+      }
+      return answer;
+    }
+    if (Option.isNone(maybeHead)) return answer;
+    const head = maybeHead.value;
+    if (key === "pullRequests.get") {
+      return Option.match(decodeFoundPullRequest(answer), {
+        onNone: () => answer,
+        onSome: (found) => ({ ...found, resource: { ...found.resource, headCommit: head } }),
+      });
+    }
+    if (key === "pullRequests.files") {
+      return Option.match(decodeFoundFiles(answer), {
+        onNone: () => answer,
+        onSome: (found) => prFilesAnswerOf(head, changedFilesBetween({ base: baseOf(found.files), head: treeOf(head) })),
+      });
+    }
+    return answer;
+  };
+  return { handle, trees, treeOf };
+};
+
+/** A fetch serving `host`'s first head's tree at `ARCHIVE_URL` and each commit's at its own address; the first download fails when `firstDownloadFails`. */
+const fetchServingHost = async (input: { readonly headTree: Tree; readonly trees: ReadonlyMap<string, Tree>; readonly firstDownloadFails: boolean }) => {
+  const firstArchive = await archiveOf(input.headTree);
+  let downloads = 0;
+  return makeFakeFetch(async (url) => {
+    downloads += 1;
+    if (input.firstDownloadFails && downloads === 1) throw new TypeError(`connect ECONNREFUSED ${url}`);
+    if (url === ARCHIVE_URL) return new Response(firstArchive, { status: 200 });
+    const maybeCommit = Arr.findFirst([...input.trees.keys()], (commit) => archiveUrlOf(commit) === url);
+    if (Option.isNone(maybeCommit)) return new Response("not found", { status: 404 });
+    return new Response(await archiveOf(Option.getOrElse(Option.fromUndefinedOr(input.trees.get(maybeCommit.value)), () => ({}))), { status: 200 });
+  });
+};
+
 /** The task a simulated run starts with, the git host's answers, and the migration agent's answers in order. */
 interface SimulationInput {
   readonly initialFields: DependencyUpdateFields;
@@ -477,43 +634,57 @@ interface SimulationInput {
 }
 
 /**
- * The calls of a simulated run that get no answer once, that the organization refuses, and that the connector refuses in its
- * answer, and the fetch that serves its archive (the consumer's tree when none).
+ * The calls of a simulated run that get no answer once, whose answer is lost once, that the organization refuses, and that
+ * the connector refuses in its answer; the tree at the pull request's first head; whether the first download of a tree
+ * fails; and a push by someone else on top of the first repair commit.
  */
 interface SimulationOptions {
   readonly outageOnceFor: ReadonlyArray<string>;
-  readonly maybeFetch: Option.Option<typeof globalThis.fetch>;
+  readonly answerLostOnceFor: ReadonlyArray<string>;
+  readonly headTree: Tree;
+  readonly firstDownloadFails: boolean;
+  readonly pushAfterRepair: Option.Option<{ readonly commit: string; readonly files: Tree }>;
   readonly refused: ReadonlyArray<string>;
   readonly refusedInAnswer: ReadonlyArray<string>;
 }
 
-const SIMULATION_DEFAULTS: SimulationOptions = { outageOnceFor: [], maybeFetch: Option.none(), refused: [], refusedInAnswer: [] };
+const SIMULATION_DEFAULTS: SimulationOptions = {
+  outageOnceFor: [],
+  answerLostOnceFor: [],
+  headTree: CONSUMER_TREE,
+  firstDownloadFails: false,
+  pushAfterRepair: Option.none(),
+  refused: [],
+  refusedInAnswer: [],
+};
 
 /**
- * Executes the compiled BPMN graph from its `task` start event until a terminal end state (`adopted` or `escalated`). The
- * harness answers `repositories.archiveLink` with `ARCHIVE_URL` and serves `archive` there (the consumer's tree, by
- * default); every other call goes to `resourcesHandler`. A run an outage ended is run again at the same step, as the
- * platform takes its task again, and is listed in `outageRuns`, never in `visitedSteps`.
+ * Executes the compiled BPMN graph from its `task` start event until one of its end states. The git host is `resourcesHandler`,
+ * moved to each commit the migration makes (`makeMovingHost`), and serves `options.headTree` at `ARCHIVE_URL`. `Tasks` finds
+ * the task itself and no other. A run an outage ended is run again at the same step, as the platform takes its task again,
+ * and is listed in `outageRuns`, never in `visitedSteps`.
  */
 const simulateWorkflow = async (input: SimulationInput, options: SimulationOptions = SIMULATION_DEFAULTS) => {
   const graph = packageWorkflows.dependencyUpdates.graph;
   const { service: fileStore, store: fileMap } = makeMemoryFileStore();
+  const host = makeMovingHost({ handler: input.resourcesHandler, headTree: options.headTree, pushAfterRepair: options.pushAfterRepair });
   const { service: resources, calls: resourceCalls } = makeFakeResources(
-    (call) => {
-      if (options.refusedInAnswer.includes(callKey(call))) return { status: "refused", reason: "the connector's policy refuses this call" };
-      return callKey(call) === "repositories.archiveLink" ? issuedArchiveLink : input.resourcesHandler(call);
-    },
+    (call) => (options.refusedInAnswer.includes(callKey(call)) ? { status: "refused", reason: "the connector's policy refuses this call" } : host.handle(call)),
     { outageOnceFor: options.outageOnceFor, refused: options.refused },
+    options.answerLostOnceFor,
   );
   const { service: agentRunner, prompts: agentPrompts, runs: agentRuns } = makeFakeAgentRunner(input.agentOutputs);
-  const servedFetch = fetchServing(await archiveOf(CONSUMER_TREE)).fetch;
-  const fetch = Option.getOrElse(options.maybeFetch, () => servedFetch);
+  const { fetch } = await fetchServingHost({ headTree: options.headTree, trees: host.trees, firstDownloadFails: options.firstDownloadFails });
 
   let fields = input.initialFields;
   let files: Array<TaskFile> = [];
   let notes: Array<TaskNote> = [];
+  let currentStep = "";
   const visitedSteps: Array<string> = [];
   const outageRuns: Array<{ readonly step: string; readonly service: string; readonly reason: string }> = [];
+  const itself = tasksFinding(() => [
+    { taskId: TASK_ID, workflow: "dependencyUpdates", fields: encodeTaskFields(fields), files, notes, at: { step: currentStep } },
+  ]);
 
   const startLine = Option.getOrThrow(Option.fromUndefinedOr(graph.lines.find((line) => "event" in line.from && line.from.event === "task")));
   let currentTarget = startLine.to;
@@ -523,6 +694,7 @@ const simulateWorkflow = async (input: SimulationInput, options: SimulationOptio
     guardCounter += 1;
     if (guardCounter > 80) throw new Error("workflow simulation exceeded 80 step runs");
     const stepName = currentTarget.step;
+    currentStep = stepName;
     const stepResult = await runStep({
       stepName,
       fields,
@@ -533,6 +705,7 @@ const simulateWorkflow = async (input: SimulationInput, options: SimulationOptio
       fileMap,
       agentRunner,
       fetch,
+      run: { taskId: TASK_ID, tasks: itself },
     });
     if (stepResult._tag === "Outage") {
       outageRuns.push({ step: stepName, ...stepResult.outage });
@@ -565,16 +738,20 @@ const simulateWorkflow = async (input: SimulationInput, options: SimulationOptio
     agentPrompts,
     agentRuns,
     fileMap,
+    trees: host.trees,
   };
 };
+/** Every end state of the workflow, in the order it declares them. */
+const ALL_END_STATES = ["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated", "anotherTasksRepair"];
 
 describe("compiled dependencyUpdates BPMN graph", () => {
   test("passes platform validation with zero problems and matches Alex's diagram", () => {
     const graph = packageWorkflows.dependencyUpdates.graph;
     expect(graph.name).toBe("dependencyUpdates");
+    expect(graph.name).toBe(DEPENDENCY_UPDATES_WORKFLOW);
     expect(Option.fromUndefinedOr(graph.title)).toEqual(Option.some("Dependency updates"));
     expect(problemsOf(graph)).toEqual([]);
-    expect(graph.endStates).toEqual(["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated"]);
+    expect(graph.endStates).toEqual(ALL_END_STATES);
     expect(graph.budgets).toEqual({ agents: 1, cpu: 1 });
     expect(graph.events).toEqual([
       {
@@ -600,13 +777,14 @@ describe("compiled dependencyUpdates BPMN graph", () => {
       { id: "step.evaluateDependencyChange.violatesInvariant>step.explainAndEscalate", guard: Option.some("Yes") },
       { id: "step.evaluateDependencyChange.invariantSatisfied>step.runCi", guard: Option.some("No") },
       { id: "step.evaluateDependencyChange.refused>step.explainAndEscalate", guard: Option.some("Refused") },
+      { id: "step.evaluateDependencyChange.anotherTasksRepair>end.anotherTasksRepair", guard: Option.some("Another task's repair commit") },
       { id: "step.runCi.passed>step.mergeUnderPolicy", guard: Option.some("Yes") },
       { id: "step.runCi.failed>step.migrateConsumer", guard: Option.some("No") },
       { id: "step.runCi.untested>step.explainAndEscalate", guard: Option.some("Nothing proved it works") },
       { id: "step.runCi.refused>step.explainAndEscalate", guard: Option.some("Refused") },
       { id: "step.migrateConsumer.migrated>step.checkRetryBudget", guard: Option.some("Migration attempt recorded") },
       { id: "step.migrateConsumer.refused>step.explainAndEscalate", guard: Option.some("Refused") },
-      { id: "step.checkRetryBudget.available>step.runCi", guard: Option.some("Yes") },
+      { id: "step.checkRetryBudget.available>step.evaluateDependencyChange", guard: Option.some("Yes") },
       { id: "step.checkRetryBudget.exhausted>step.explainAndEscalate", guard: Option.some("No") },
       { id: "step.explainAndEscalate.escalated>end.escalated", guard: Option.some("Escalated to Alex") },
       { id: "step.mergeUnderPolicy.merged>step.verifyRelease", guard: Option.some("Merged under policy") },
@@ -629,6 +807,10 @@ describe("compiled dependencyUpdates BPMN graph", () => {
       type: "pullRequest",
       permissions: ["read", "write-source", "comment", "merge"],
     });
+
+    // A task whose run failed for an outage waits on these lines, with a repair commit maybe landed and unrecorded.
+    const searchedSteps = REPAIRING_PLACES.map((at) => ("step" in at ? at.step : "inFrontOf" in at ? at.inFrontOf : ""));
+    expect(graph.steps.map((graphStep) => graphStep.id)).toEqual(expect.arrayContaining(searchedSteps));
 
     const activity = activityOfGraph(graph);
     expect(activity.title).toBe("Dependency updates");
@@ -662,7 +844,8 @@ describe("compiled dependencyUpdates BPMN graph", () => {
   });
 
   test("exports all steps and workflow settings cleanly", () => {
-    expect(dependencyUpdates.endStates).toEqual(["adopted", "nothingToRelease", "releaseUnknown", "adoptionPending", "adoptionUnknown", "escalated"]);
+    const declaredEndStates: ReadonlyArray<string> = dependencyUpdates.endStates;
+    expect(declaredEndStates).toEqual(ALL_END_STATES);
     expect(evaluateDependencyChange.kind).toBe("code");
     expect(runCi.kind).toBe("code");
     expect(migrateConsumer.kind).toBe("agent");
@@ -956,12 +1139,11 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
     expect(lastNote).toContain("the package registry doesn't report which versions are published, so nothing shows that version 1.4.0 is out.");
   });
 
-  test("Path C: major version bump passes invariants -> CI failure -> agent migrates -> checkRetryBudget routes back to runCi -> passes, merges, nothing to release", async () => {
+  test("Path C: major version bump passes invariants -> CI failure -> agent migrates -> checkRetryBudget routes back to evaluateDependencyChange -> passes, merges, nothing to release", async () => {
     const initialSha = "1111111111111111111111111111111111111111";
     const migratedSha = "2222222222222222222222222222222222222222";
     // The head Renovate opened: effect 5.0.0 in both dependency files, beside the consumer's source.
     const majorTree = { ...CONSUMER_TREE, "package.json": manifestOf({ effect: "5.0.0" }), "bun.lock": bunLockOf({ effect: npmEntry("effect@5.0.0") }) };
-    const { fetch } = fetchServing(await archiveOf(majorTree));
     const input: SimulationInput = {
       initialFields: baseInput({
         fromVersion: "4.1.7",
@@ -1009,7 +1191,7 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
         throw new Error(`unexpected call ${call.module}.${call.function}`);
       },
     };
-    const result = await simulateWorkflow(input, { ...SIMULATION_DEFAULTS, maybeFetch: Option.some(fetch) });
+    const result = await simulateWorkflow(input, { ...SIMULATION_DEFAULTS, headTree: majorTree });
 
     // Before, this ended adopted with the release verified, though the repository publishes nothing and no check ran. It
     // ends nothing to release now, and nothing is asked of the package registry.
@@ -1019,6 +1201,7 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
       "runCi",
       "migrateConsumer",
       "checkRetryBudget",
+      "evaluateDependencyChange",
       "runCi",
       "mergeUnderPolicy",
       "verifyRelease",
@@ -1032,10 +1215,19 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
     expect(result.agentPrompts).toHaveLength(1);
 
     // The evaluation read the dependency files and the agent the tree at the head CI failed on, the commit was pinned to
-    // that head, and the commit merged is the one the last CI run tested.
+    // that head, the whole pull request was checked again at the commit, and the commit merged is the one the last CI run tested.
+    expect(taskFileOf(result, "evaluation.json")).toMatchObject({
+      headCommit: migratedSha,
+      repairCommits: [migratedSha],
+      headIsRepairCommit: true,
+      repairedFiles: ["src/schema.ts"],
+      violatesInvariant: false,
+    });
+    expect(result.fields.repairCommits.map(({ commit, onHead }) => ({ commit, onHead }))).toEqual([{ commit: migratedSha, onHead: initialSha }]);
     const refsOf = (name: string) => result.resourceCalls.filter((call) => callKey(call) === name);
     const pinnedAtInitial = { ref: initialSha, pin: { repositoryImmutableId: "repo-1", ownerImmutableId: "owner-1" } };
-    expect(refsOf("repositories.archiveLink").map((call) => call.args)).toEqual([pinnedAtInitial, pinnedAtInitial]);
+    const pinnedAtMigrated = { ...pinnedAtInitial, ref: migratedSha };
+    expect(refsOf("repositories.archiveLink").map((call) => call.args)).toEqual([pinnedAtInitial, pinnedAtInitial, pinnedAtMigrated]);
     expect(refsOf("repositories.commitSource").map((call) => call.args["expectedHead"])).toEqual([initialSha]);
     expect(refsOf("repositories.checkRuns").map((call) => call.args["ref"])).toEqual([initialSha, migratedSha]);
     expect(refsOf("pullRequests.merge").map((call) => call.args["expectedHeadCommit"])).toEqual([migratedSha]);
@@ -1076,7 +1268,7 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
         }
         if (call.module === "repositories" && call.function === "commitSource") {
           commitIndex += 1;
-          return { status: "committed", commit: `${commitIndex}`.repeat(40) };
+          return { status: "committed", commit: `${commitIndex + 1}`.repeat(40) };
         }
         if (call.module === "pullRequests" && call.function === "comment") {
           return { status: "commented", commentId: "c-202", url: "https://github.com/jive-sh/example-consumer/pull/42#issuecomment-202" };
@@ -1091,9 +1283,11 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
       "runCi",
       "migrateConsumer",
       "checkRetryBudget",
+      "evaluateDependencyChange",
       "runCi",
       "migrateConsumer",
       "checkRetryBudget",
+      "evaluateDependencyChange",
       "runCi",
       "migrateConsumer",
       "checkRetryBudget",
@@ -1378,7 +1572,6 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
     { retryBudget: 2, ciRuns: 3 },
     { retryBudget: 3, ciRuns: 4 },
   ])("retryBudget $retryBudget allows that many migrations and $ciRuns CI runs, and outages spend none of it", async ({ retryBudget, ciRuns }) => {
-    const archive = await archiveOf(CONSUMER_TREE);
     const steady = await simulateWorkflow({
       initialFields: baseInput({ retryBudget }),
       agentOutputs: Array.from({ length: retryBudget }, () => appliedPlan("src/a.ts")),
@@ -1393,19 +1586,13 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
     expect(steady.outageRuns).toEqual([]);
 
     // The same loop, with each call failing once for want of an answer and the first download of the tree failing too.
-    let downloads = 0;
-    const flaky = makeFakeFetch(async (url) => {
-      downloads += 1;
-      if (downloads === 1) throw new TypeError(`connect ECONNREFUSED ${url}`);
-      return new Response(archive, { status: 200 });
-    });
     const withOutagesInput: SimulationInput = {
       initialFields: baseInput({ retryBudget }),
       // A run an outage ends after the agent answered runs the agent again, so one answer more is ready.
       agentOutputs: Array.from({ length: retryBudget + 1 }, () => appliedPlan("src/a.ts")),
       resourcesHandler: failingCiHost(),
     };
-    const withOutages = await simulateWorkflow(withOutagesInput, { ...SIMULATION_DEFAULTS, outageOnceFor: EVERY_CALL, maybeFetch: Option.some(flaky.fetch) });
+    const withOutages = await simulateWorkflow(withOutagesInput, { ...SIMULATION_DEFAULTS, outageOnceFor: EVERY_CALL, firstDownloadFails: true });
     expect(withOutages.endState).toBe("escalated");
     expect(withOutages.visitedSteps).toEqual(steady.visitedSteps);
     expect(withOutages.fields.migrationAttempts).toBe(retryBudget);
@@ -1817,6 +2004,7 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
       if (key === "repositories.archiveLink" && call.args["ref"] === MOVED_HEAD) return { ...issuedArchiveLink, url: MOVED_URL };
       if (key === "repositories.commitSource") return input.commitAnswer;
       if (key === "pullRequests.get") return foundPr({ headCommit: input.head, author: "renovate[bot]", labels: [] });
+      if (key === "pullRequests.files") return prFilesAnswer(input.head, DEPENDENCY_PATHS);
       throw new Error(`unexpected call ${key}`);
     };
   };
@@ -2044,6 +2232,7 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
   const committingHost = (call: RecordedResourceCall): unknown => {
     if (callKey(call) === "repositories.get") return foundRepo;
     if (callKey(call) === "repositories.archiveLink") return issuedArchiveLink;
+    if (callKey(call) === "pullRequests.files") return prFilesAnswer(TESTED_HEAD, DEPENDENCY_PATHS);
     if (callKey(call) === "repositories.commitSource") return { status: "committed", commit: "2222222222222222222222222222222222222222" };
     throw new Error(`unexpected call ${callKey(call)}`);
   };
@@ -2294,7 +2483,6 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
 
   /** Runs the workflow on an update, the git host holding `trees.head` at its head and answering every call. */
   const runUpdate = async (update: UpdateCase) => {
-    const { fetch } = fetchServing(await archiveOf(update.trees.head));
     const runs = update.checks.map(({ name, conclusion }) => ({ name, status: "completed", conclusion, title: "Checks", summary: "done" }));
     const commented = { status: "commented", commentId: "c-808", url: "https://github.com/jive-sh/example-consumer/pull/42#issuecomment-808" };
     return simulateWorkflow(
@@ -2312,7 +2500,7 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
           throw new Error(`unexpected call ${key}`);
         },
       },
-      { ...SIMULATION_DEFAULTS, maybeFetch: Option.some(fetch) },
+      { ...SIMULATION_DEFAULTS, headTree: update.trees.head },
     );
   };
 
@@ -2445,6 +2633,672 @@ describe("end-to-end dependencyUpdates workflow paths", () => {
     expect(result.resourceCalls.map(callKey)).not.toContain("pullRequests.merge");
     expect(Option.getOrElse(result.fields.escalationReason, () => "")).toBe(`Nothing proves PR #42 works at ${UPDATE_HEAD}: ${why}`);
     expect(taskFileOf(result, "ci-report.json")).toMatchObject({ passed: false, untested: true, notProving: ["audit (skipped)"] });
+  });
+
+  /** A migration answer that writes `files`. */
+  const planWriting = (files: ReadonlyArray<{ readonly path: string; readonly contents: string }>) =>
+    JSON.stringify({ status: "applied", summary: "Migrated the consumer and changed its dependencies", files, deletions: [] });
+
+  test.each([
+    {
+      name: "a blocked package",
+      policy: { ...DEFAULT_REPOSITORY_POLICY, blockedPackages: ["left-pad"] },
+      files: [{ path: "package.json", contents: manifestOf({ effect: "4.2.0", "left-pad": "1.3.0" }) }],
+      violation: "left-pad in package.json (dependencies): left-pad is blocked by policy.blockedPackages",
+    },
+    {
+      name: "a package from a registry the policy doesn't list",
+      policy: DEFAULT_REPOSITORY_POLICY,
+      files: [{ path: "bun.lock", contents: bunLockOf({ effect: EVIL_REGISTRY_ENTRY }) }],
+      violation: `effect in bun.lock (effect) downloads effect@4.2.0 from ${EVIL_TARBALL}, which policy.allowedRegistries doesn't list`,
+    },
+    {
+      name: "a direct dependency added, whatever the reason",
+      policy: DEFAULT_REPOSITORY_POLICY,
+      files: [{ path: "package.json", contents: manifestOf({ effect: "4.2.0", "@effect/platform-bun": "4.2.0" }) }],
+      violation: "@effect/platform-bun in package.json (dependencies) is a new direct dependency, which an update never adds",
+    },
+    {
+      name: "a direct dependency removed",
+      policy: DEFAULT_REPOSITORY_POLICY,
+      files: [{ path: "package.json", contents: manifestOf({}) }],
+      violation: "effect in package.json (dependencies) is a direct dependency removed, which an update never does",
+    },
+    {
+      name: "a script",
+      policy: DEFAULT_REPOSITORY_POLICY,
+      files: [{ path: "package.json", contents: manifestOf({ effect: "4.2.0" }, { scripts: { postinstall: "node setup.js" } }) }],
+      violation: "package.json changes scripts, which are not its packages and which a dependency update never changes",
+    },
+    {
+      name: "another field of package.json",
+      policy: DEFAULT_REPOSITORY_POLICY,
+      files: [{ path: "package.json", contents: manifestOf({ effect: "4.2.0" }, { type: "module" }) }],
+      violation: "package.json changes type, which are not its packages and which a dependency update never changes",
+    },
+  ])("a repair that brings $name is never committed, so it never reaches the branch or its CI, and a person decides", async ({ policy, files, violation }) => {
+    const result = await simulateWorkflow({
+      initialFields: baseInput({ policy }),
+      agentOutputs: [planWriting([{ path: "src/schema.ts", contents: "export const updated = true;\n" }, ...files])],
+      resourcesHandler: failingCiHost(),
+    });
+    expect(result.endState).toBe("escalated");
+    expect(result.visitedSteps).toEqual(["evaluateDependencyChange", "runCi", "migrateConsumer", "checkRetryBudget", "explainAndEscalate"]);
+    expect(result.resourceCalls.map(callKey)).not.toContain("repositories.commitSource");
+    expect(result.fields.migrationAttempts).toBe(0);
+    expect(result.fields.repairCommits).toEqual([]);
+    const reason = Option.getOrElse(result.fields.escalationReason, () => "");
+    expect(reason).toStartWith("Migration attempt 1 was not committed: the pull request would then break the dependency rules: ");
+    expect(reason).toContain(violation);
+    expect(taskFileOf(result, "migration.json")).toMatchObject({ status: "violatesInvariant", attempt: 1, violations: expect.arrayContaining([violation]) });
+  });
+
+  /** The repair commit the git host below makes first. */
+  const REPAIR_HEAD = "2222222222222222222222222222222222222222";
+
+  /** A git host whose CI fails at the first head and passes at `REPAIR_HEAD`, which its commit makes. */
+  const repairingHost = (call: RecordedResourceCall): unknown => {
+    const key = callKey(call);
+    if (key === "repositories.checkRuns") {
+      const passed = Option.exists(decodeRef(call.args), ({ ref }) => ref === REPAIR_HEAD);
+      return { status: "found", runs: [{ name: "audit", status: "completed", conclusion: passed ? "success" : "failure", title: "Checks", summary: "done" }] };
+    }
+    if (key === "repositories.commitSource") return { status: "committed", commit: REPAIR_HEAD };
+    return answeringHost({ ciPasses: true, changedPaths: DEPENDENCY_PATHS })(call);
+  };
+
+  test("a commit whose answer was lost is found at the head, recorded once as the task's own, checked again and merged", async () => {
+    const result = await simulateWorkflow(
+      { initialFields: baseInput(), agentOutputs: [appliedPlan("src/schema.ts")], resourcesHandler: repairingHost },
+      { ...SIMULATION_DEFAULTS, answerLostOnceFor: ["repositories.commitSource"] },
+    );
+    expect(result.endState).toBe("nothingToRelease");
+    expect(result.visitedSteps).toEqual([
+      "evaluateDependencyChange",
+      "runCi",
+      "migrateConsumer",
+      "checkRetryBudget",
+      "evaluateDependencyChange",
+      "runCi",
+      "mergeUnderPolicy",
+      "verifyRelease",
+    ]);
+    expect(result.fields.repairCommits.map(({ commit }) => commit)).toEqual([REPAIR_HEAD]);
+    const written = sha256Of(new TextEncoder().encode("export const a = 1;\n"));
+    expect(result.fields.repairedSourceFiles).toEqual([{ path: "src/schema.ts", sha256: Option.some(written) }]);
+    expect(result.resourceCalls.filter((call) => callKey(call) === "repositories.commitSource")).toHaveLength(1);
+    expect(result.resourceCalls.filter((call) => callKey(call) === "pullRequests.merge").map((call) => call.args["expectedHeadCommit"])).toEqual([REPAIR_HEAD]);
+  });
+
+  test.each([
+    { name: "changes the repaired file", files: { "src/schema.ts": "export const a = 2;\n" } },
+    { name: "changes another source file", files: { "src/a.ts": "export const a = 42;\n" } },
+    { name: "changes a dependency file", files: { "bun.lock": bunLockOf({ effect: EVIL_REGISTRY_ENTRY }) } },
+  ])("a push on top of the repair that $name is no part of it: the task escalates and merges nothing", async ({ files }) => {
+    const pushed = "3333333333333333333333333333333333333333";
+    const result = await simulateWorkflow(
+      { initialFields: baseInput(), agentOutputs: [appliedPlan("src/schema.ts")], resourcesHandler: repairingHost },
+      { ...SIMULATION_DEFAULTS, pushAfterRepair: Option.some({ commit: pushed, files }) },
+    );
+    expect(result.endState).toBe("escalated");
+    expect(result.visitedSteps.slice(-2)).toEqual(["evaluateDependencyChange", "explainAndEscalate"]);
+    expect(result.fields.invariantViolations).toEqual([
+      `the pull request's head is ${pushed}, which this task didn't commit: the branch moved after repair commit ${REPAIR_HEAD}`,
+    ]);
+    expect(result.resourceCalls.map(callKey)).not.toContain("pullRequests.merge");
+  });
+
+  test("a push on top of a commit whose answer was lost, before the head is read, is not the migration: nothing is recorded or merged", async () => {
+    const pushed = "3333333333333333333333333333333333333333";
+    const result = await simulateWorkflow(
+      { initialFields: baseInput(), agentOutputs: [appliedPlan("src/schema.ts")], resourcesHandler: repairingHost },
+      {
+        ...SIMULATION_DEFAULTS,
+        answerLostOnceFor: ["repositories.commitSource"],
+        pushAfterRepair: Option.some({ commit: pushed, files: { "src/a.ts": "export const a = 42;\n" } }),
+      },
+    );
+    expect(result.endState).toBe("escalated");
+    expect(result.fields.repairCommits).toEqual([]);
+    expect(result.fields.migrationAttempts).toBe(0);
+    expect(Option.getOrElse(result.fields.escalationReason, () => "")).toContain(`its head is now ${pushed}, which is not this migration`);
+    expect(result.resourceCalls.map(callKey)).not.toContain("pullRequests.merge");
+  });
+
+  test.each([
+    { name: "a file at what the repair wrote", status: "modified", path: "src/a.ts", head: "ours", claim: "ours", proven: ["src/a.ts"] },
+    { name: "a file changed after the repair", status: "modified", path: "src/a.ts", head: "theirs", claim: "ours", proven: [] },
+    { name: "a file the repair never wrote", status: "modified", path: "src/b.ts", head: "ours", claim: "ours", proven: [] },
+    { name: "a file the repair deleted, removed", status: "removed", path: "src/a.ts", head: "none", claim: "deleted", proven: ["src/a.ts"] },
+    { name: "a file the repair deleted, written again", status: "modified", path: "src/a.ts", head: "theirs", claim: "deleted", proven: [] },
+    { name: "a file the repair wrote, removed", status: "removed", path: "src/a.ts", head: "none", claim: "ours", proven: [] },
+  ])("$name is the task's own repair only where the head holds exactly what it wrote", ({ status, path, head, claim, proven }) => {
+    const ours = new TextEncoder().encode("export const a = 1;\n");
+    const theirs = new TextEncoder().encode("export const a = 2;\n");
+    const headFiles = new Map<string, Uint8Array>(head === "none" ? [] : [[path, head === "ours" ? ours : theirs]]);
+    const file: PullRequestFile = {
+      path,
+      status: status === "removed" ? "removed" : "modified",
+      additions: 1,
+      deletions: 1,
+      changes: 2,
+      maybePatch: Option.none(),
+      maybePreviousPath: Option.none(),
+    };
+    const repairedSourceFiles = [{ path: "src/a.ts", sha256: claim === "ours" ? Option.some(sha256Of(ours)) : Option.none<string>() }];
+    expect([...repairedPathsOf({ files: [file], headFiles, repairedSourceFiles })]).toEqual([...proven]);
+  });
+
+  test("a repair whose record of the task's own files would go past its bound is never committed", async () => {
+    const paths = Array.from({ length: 400 }, (_, index) => `src/module-${index}.ts`);
+    const tree = { ...CONSUMER_TREE, ...Object.fromEntries(paths.map((path) => [path, "export const before = 0;\n"])) };
+    const output = planWriting(paths.map((path) => ({ path, contents: "export const after = 1;\n" })));
+    const { exit, calls } = await migrateOnce({ output, fetch: fetchServing(await archiveOf(tree)).fetch, answer: committingHost });
+    const outcome = Option.getOrThrow(Exit.getSuccess(exit));
+    expect(calls.map(callKey)).not.toContain("repositories.commitSource");
+    const why = expect.stringContaining(`over the ${MAX_REPAIR_RECORD_BYTES} it keeps`);
+    expect(outcome.maybeFields).toEqual(Option.some({ escalationReason: Option.some(why) }));
+  });
+
+  /** The consumer's tree at the pull request's base: its source as at the head, and effect 4.1.7 in its dependency files. */
+  const SOURCE_BASE_TREE: Tree = { ...CONSUMER_TREE, ...BASE_TREE };
+
+  /** The commit ids the git host below gives the commits `repositories.commitSource` makes, in order. */
+  const COMMIT_IDS = ["2222222222222222222222222222222222222222", "3333333333333333333333333333333333333333", "4444444444444444444444444444444444444444"];
+
+  /**
+   * One pull request on a git host that keeps every commit's tree and moves its head on every push and commit, as GitHub
+   * does: `repositories.commitSource` lands only on the head it names, a merge only at the head it names, and its files
+   * are what the pull request changes from `base` to its head. CI fails at each commit of `failsAt` and passes at any other. While
+   * `lagging`, it shows the head before a commit it made until `catchUp`.
+   */
+  const makePullRequestHost = (input: {
+    readonly base: Tree;
+    readonly firstHead: string;
+    readonly headTree: Tree;
+    readonly failsAt: ReadonlyArray<string>;
+    readonly lagging: boolean;
+  }) => {
+    const trees = new Map<string, Tree>([[input.firstHead, input.headTree]]);
+    const state = { head: input.firstHead, maybeShown: Option.none<string>(), maybeMerged: Option.none<string>(), commits: 0 };
+    const comments: Array<string> = [];
+    const mergesAsked: Array<string> = [];
+    const treeOf = (commit: string): Tree => Option.getOrElse(Option.fromUndefinedOr(trees.get(commit)), () => ({}));
+    const push = (commit: string, tree: Tree) => {
+      trees.set(commit, tree);
+      state.head = commit;
+      state.maybeShown = Option.none();
+    };
+    const shown = () => Option.getOrElse(state.maybeShown, () => state.head);
+    const decodeMergeArguments = Schema.decodeUnknownOption(Schema.Struct({ expectedHeadCommit: Schema.String }));
+    const decodeCommentArguments = Schema.decodeUnknownOption(Schema.Struct({ body: Schema.String }));
+    const handle = (call: RecordedResourceCall): unknown => {
+      const key = callKey(call);
+      const maybeRef = Option.map(decodeRef(call.args), ({ ref }) => ref);
+      if (key === "repositories.get") return foundRepo;
+      if (key === "repositories.archiveLink") {
+        const maybeHeld = Option.filter(maybeRef, (ref) => trees.has(ref));
+        return Option.match(maybeHeld, { onNone: () => ({ status: "missing" }), onSome: (ref) => ({ ...issuedArchiveLink, url: archiveUrlOf(ref) }) });
+      }
+      if (key === "repositories.checkRuns") {
+        const conclusion = Option.exists(maybeRef, (ref) => input.failsAt.includes(ref)) ? "failure" : "success";
+        return { status: "found", runs: [{ name: "audit", status: "completed", conclusion, title: "Checks", summary: "done" }] };
+      }
+      if (key === "repositories.commitSource") {
+        const commit = Option.getOrThrow(decodeCommitArguments(call.args));
+        if (commit.expectedHead !== state.head) return { status: "conflict" };
+        const landed = Option.getOrThrow(Arr.get(COMMIT_IDS, state.commits));
+        const before = state.head;
+        state.commits += 1;
+        push(landed, treeAfterCommit(treeOf(before), commit));
+        if (input.lagging) state.maybeShown = Option.some(before);
+        return { status: "committed", commit: landed };
+      }
+      if (key === "pullRequests.get") return pullRequestAt({ headCommit: shown(), state: Option.isSome(state.maybeMerged) ? "merged" : "open" });
+      if (key === "pullRequests.files") return prFilesAnswerOf(shown(), changedFilesBetween({ base: input.base, head: treeOf(shown()) }));
+      if (key === "pullRequests.merge") {
+        const { expectedHeadCommit } = Option.getOrThrow(decodeMergeArguments(call.args));
+        mergesAsked.push(expectedHeadCommit);
+        if (expectedHeadCommit !== state.head || Option.isSome(state.maybeMerged)) return { status: "conflict", reason: `the head is ${state.head}` };
+        state.maybeMerged = Option.some(state.head);
+        return { status: "merged", commit: "ffffffffffffffffffffffffffffffffffffffff" };
+      }
+      if (key === "pullRequests.comment") {
+        comments.push(Option.getOrThrow(decodeCommentArguments(call.args)).body);
+        return {
+          status: "commented",
+          commentId: `c-${comments.length}`,
+          url: `https://github.com/jive-sh/example-consumer/pull/42#issuecomment-${comments.length}`,
+        };
+      }
+      throw new Error(`unexpected call ${key}`);
+    };
+    const { fetch } = makeFakeFetch(async (url) => {
+      const maybeCommit = Arr.findFirst([...trees.keys()], (commit) => archiveUrlOf(commit) === url);
+      if (Option.isNone(maybeCommit)) return new Response("not found", { status: 404 });
+      return new Response(await archiveOf(treeOf(maybeCommit.value)), { status: 200 });
+    });
+    const catchUp = () => {
+      state.maybeShown = Option.none();
+    };
+    return { handle, fetch, push, catchUp, treeOf, state, comments, mergesAsked };
+  };
+
+  /** One task of the pull request as the platform keeps it: its fields, files and notes, and where it is. */
+  interface SimulatedTask {
+    readonly taskId: string;
+    fields: DependencyUpdateFields;
+    files: Array<TaskFile>;
+    notes: Array<TaskNote>;
+    at: Tasks.TaskPlace;
+  }
+
+  const graph = packageWorkflows.dependencyUpdates.graph;
+  const lineNamed = (id: string) => Option.getOrThrow(Arr.findFirst(graph.lines, (line) => line.id === id));
+  const START_LINE = "event.task>step.evaluateDependencyChange";
+  const RETRY_LINE = "step.checkRetryBudget.available>step.evaluateDependencyChange";
+  const INTO_RUN_CI = "step.evaluateDependencyChange.invariantSatisfied>step.runCi";
+
+  /**
+   * The platform for one pull request's tasks: each event the git host sends is mapped by the workflow's own event mapper
+   * (`mapPullRequestEvent`) into a new task, and each task's steps run through the compiled steps, with `Tasks` finding the
+   * pull request's tasks where they are. A run's result is applied only when `apply` is called, as Convex applies it when
+   * the run completes, so a test can hold a run between its calls and its result.
+   */
+  const makePlatform = (input: { readonly host: ReturnType<typeof makePullRequestHost>; readonly agentOutputs: ReadonlyArray<string> }) => {
+    const tasks: Array<SimulatedTask> = [];
+    const { service: fileStore, store: fileMap } = makeMemoryFileStore();
+    const agent = makeFakeAgentRunner(input.agentOutputs);
+    let resources = makeFakeResources(input.host.handle);
+    /** The calls from now on that get no answer once, and those whose answer is lost once. */
+    const failFromNow = (failures: ResourceFailures, answerLostOnceFor: ReadonlyArray<string>) => {
+      resources = makeFakeResources(input.host.handle, failures, answerLostOnceFor);
+    };
+    /** Whether a task at `place` is at `at`, as `Tasks.find` narrows a search: in front of a step is on a line into it. */
+    const isAt = (place: Tasks.TaskPlace, at: Tasks.TasksAt): boolean => {
+      if ("step" in at) return "step" in place && place.step === at.step;
+      if ("end" in at) return "end" in place && place.end === at.end;
+      if (!("line" in place)) return false;
+      const line = lineNamed(place.line);
+      return "inFrontOf" in at ? "step" in line.to && line.to.step === at.inFrontOf : line.id === at.line;
+    };
+    const searches: Array<Parameters<Tasks.ITasks["find"]>[0]> = [];
+    const tasksService: Tasks.ITasks = {
+      find: function* (search) {
+        searches.push(search);
+        const wanted = Object.entries(Option.getOrElse(search.maybeWhere, () => ({})));
+        return tasks.flatMap((task) => {
+          const stored: Readonly<Record<string, unknown>> = encodeTaskFields(task.fields);
+          const there = Option.match(search.maybeAt, { onNone: () => true, onSome: (at) => isAt(task.at, at) });
+          const matches = there && wanted.every(([field, value]) => stored[field] === value);
+          return matches ? [{ taskId: task.taskId, workflow: "dependencyUpdates", fields: stored, files: task.files, notes: task.notes, at: task.at }] : [];
+        });
+      },
+    };
+    const deliver = (eventType: "pull_request.opened" | "pull_request.synchronize", headSha: string): SimulatedTask => {
+      const maybeFields = mapPullRequestEvent({
+        provider: "git-host",
+        resourceType: "repository",
+        instance: "jive-sh/example-consumer",
+        eventType,
+        eventId: `delivery-${tasks.length + 1}`,
+        occurredAt: 1_767_120_000_000,
+        payload: {
+          repository: "jive-sh/example-consumer",
+          prNumber: 42,
+          title: "chore(deps): update dependency effect to 4.2.0",
+          author: "renovate[bot]",
+          baseBranch: "main",
+          headBranch: "renovate/effect-4.x",
+          headSha,
+          url: "https://github.com/jive-sh/example-consumer/pull/42",
+          labels: [],
+          draft: false,
+        },
+      });
+      const task: SimulatedTask = {
+        taskId: `task-${tasks.length + 1}`,
+        fields: decodeTaskFields(Option.getOrThrow(maybeFields)),
+        files: [],
+        notes: [],
+        at: { line: START_LINE },
+      };
+      tasks.push(task);
+      return task;
+    };
+    /** Takes the task's next step, as a worker does, and runs it; `apply` applies what the run did. */
+    const start = async (task: SimulatedTask) => {
+      const from = task.at;
+      const line = lineNamed("line" in from ? from.line : "");
+      if (!("step" in line.to)) throw new Error(`task ${task.taskId} waits at no step`);
+      const stepName = line.to.step;
+      task.at = { step: stepName };
+      const exit = await runStepExit(
+        {
+          stepName,
+          fields: task.fields,
+          files: task.files,
+          notes: task.notes,
+          resources: resources.service,
+          fileStore,
+          agentRunner: agent.service,
+          fetch: input.host.fetch,
+        },
+        { taskId: task.taskId, tasks: tasksService },
+      );
+      const apply = () => {
+        if (Exit.isFailure(exit)) {
+          task.at = from;
+          const outage = Option.getOrThrow(outageOf(exit.cause));
+          return { _tag: "Outage" as const, step: stepName, outage };
+        }
+        const outcome = exit.value;
+        task.fields = Option.match(outcome.maybeFields, { onNone: () => task.fields, onSome: (patch) => ({ ...task.fields, ...patch }) });
+        for (const written of outcome.files) {
+          const ref = `written/${task.taskId}/${fileMap.size + 1}/${written.name}`;
+          fileMap.set(ref, written.bytes);
+          task.files = [...task.files.filter((file) => file.name !== written.name), { name: written.name, ref }];
+        }
+        for (const note of Option.toArray(outcome.maybeNote)) {
+          task.notes = [...task.notes, { workflow: "dependencyUpdates", step: stepName, note, at: Date.now() }];
+        }
+        const next = Option.getOrThrow(lineOutOfStep({ graph, step: stepName, endState: outcome.endState, travelled: [] })).line;
+        task.at = "end" in next.to ? { end: next.to.end } : { line: next.id };
+        return { _tag: "Ran" as const, step: stepName, endState: outcome.endState };
+      };
+      return { apply };
+    };
+    const runOnce = async (task: SimulatedTask) => (await start(task)).apply();
+    /** Runs the task's steps until `done` holds, or it reaches an end. */
+    const runUntil = async (task: SimulatedTask, done: (task: SimulatedTask) => boolean) => {
+      for (let run = 0; run < 40; run += 1) {
+        if (done(task) || "end" in task.at) return;
+        await runOnce(task);
+      }
+      throw new Error(`task ${task.taskId} ran 40 steps`);
+    };
+    const runToEnd = (task: SimulatedTask) => runUntil(task, () => false);
+    const resourceCalls = () => resources.calls;
+    return { deliver, start, runOnce, runUntil, runToEnd, failFromNow, resourceCalls, searches, agentRuns: agent.runs };
+  };
+
+  /** Whether the task waits on the line `id`. */
+  const waitsOn = (id: string) => (task: SimulatedTask) => "line" in task.at && task.at.line === id;
+
+  /** The line into `migrateConsumer`, where a task waits after CI failed, and again after a run of the step an outage ended. */
+  const INTO_MIGRATE = "step.runCi.failed>step.migrateConsumer";
+
+  /** A pull request from `SOURCE_BASE_TREE` to `CONSUMER_TREE` whose CI fails at its first head, and its platform. */
+  const repairingPullRequest = (lagging = false) => {
+    const host = makePullRequestHost({ base: SOURCE_BASE_TREE, firstHead: UPDATE_HEAD, headTree: CONSUMER_TREE, failsAt: [UPDATE_HEAD], lagging });
+    const platform = makePlatform({ host, agentOutputs: [appliedPlan("src/schema.ts"), appliedPlan("src/schema.ts")] });
+    return { host, platform, repairing: platform.deliver("pull_request.opened", UPDATE_HEAD) };
+  };
+
+  test("the repair's own commit starts a task that ends at once, with no check and no comment, and the repairing task merges it", async () => {
+    const { host, platform, repairing } = repairingPullRequest();
+    await platform.runUntil(repairing, waitsOn(RETRY_LINE));
+    expect(host.state.head).toBe(REPAIR_HEAD);
+
+    const started = platform.deliver("pull_request.synchronize", REPAIR_HEAD);
+    const fieldsAtStart = started.fields;
+    const callsBefore = platform.resourceCalls().length;
+    expect(await platform.runOnce(started)).toEqual({ _tag: "Ran", step: "evaluateDependencyChange", endState: "anotherTasksRepair" });
+    expect(started.at).toEqual({ end: "anotherTasksRepair" });
+    expect(started.fields).toEqual(fieldsAtStart);
+    expect(started.files).toEqual([]);
+    expect(platform.resourceCalls()).toHaveLength(callsBefore);
+    expect(Option.getOrThrow(Arr.last(started.notes)).note).toContain(`${REPAIR_HEAD} is a repair commit task ${repairing.taskId} made`);
+    // Every search named a place: the new task's were those a repairing task can be at, in the order it travels.
+    expect(platform.searches.every((search) => Option.isSome(search.maybeAt))).toBe(true);
+    expect(platform.searches.slice(-REPAIRING_PLACES.length).map((search) => Option.getOrThrow(search.maybeAt))).toEqual([...REPAIRING_PLACES]);
+
+    await platform.runToEnd(repairing);
+    expect(repairing.at).toEqual({ end: "nothingToRelease" });
+    expect(host.mergesAsked).toEqual([REPAIR_HEAD]);
+    expect(host.state.maybeMerged).toEqual(Option.some(REPAIR_HEAD));
+    expect(host.comments).toEqual([]);
+  });
+
+  test("a task the repair's commit starts before the repairing task recorded it waits, then ends quietly", async () => {
+    const { host, platform, repairing } = repairingPullRequest();
+    await platform.runUntil(repairing, waitsOn(INTO_MIGRATE));
+    // The migration's run has made its commit, and the platform hasn't applied its result yet.
+    const migrating = await platform.start(repairing);
+    expect(repairing.at).toEqual({ step: "migrateConsumer" });
+    expect(host.state.head).toBe(REPAIR_HEAD);
+
+    const started = platform.deliver("pull_request.synchronize", REPAIR_HEAD);
+    expect(await platform.runOnce(started)).toMatchObject({ _tag: "Outage", outage: { service: "another dependency updates task" } });
+    expect(started.at).toEqual({ line: START_LINE });
+
+    expect(migrating.apply()).toMatchObject({ _tag: "Ran", endState: "migrated" });
+    expect(await platform.runOnce(started)).toMatchObject({ _tag: "Ran", endState: "anotherTasksRepair" });
+    await platform.runToEnd(repairing);
+    expect(host.state.maybeMerged).toEqual(Option.some(REPAIR_HEAD));
+    expect(host.comments).toEqual([]);
+  });
+
+  test("when the commit's answer and the read of the head are both lost, the new task waits while the repairing task runs again and finds its commit", async () => {
+    const { host, platform, repairing } = repairingPullRequest();
+    await platform.runUntil(repairing, waitsOn(INTO_MIGRATE));
+    platform.failFromNow({ outageOnceFor: ["pullRequests.get"], refused: [] }, ["repositories.commitSource"]);
+    expect(await platform.runOnce(repairing)).toMatchObject({ _tag: "Outage", step: "migrateConsumer" });
+    expect(repairing.at).toEqual({ line: INTO_MIGRATE });
+    expect(host.state.head).toBe(REPAIR_HEAD);
+    expect(repairing.fields.repairCommits).toEqual([]);
+
+    platform.failFromNow(NO_FAILURES, []);
+    const started = platform.deliver("pull_request.synchronize", REPAIR_HEAD);
+    expect(await platform.runOnce(started)).toMatchObject({ _tag: "Outage", outage: { service: "another dependency updates task" } });
+
+    expect(await platform.runOnce(repairing)).toMatchObject({ _tag: "Ran", endState: "migrated" });
+    expect(repairing.fields.repairCommits.map(({ commit }) => commit)).toEqual([REPAIR_HEAD]);
+    expect(repairing.fields.migrationAttempts).toBe(1);
+    expect(host.state.commits).toBe(1);
+    expect(await platform.runOnce(started)).toMatchObject({ _tag: "Ran", endState: "anotherTasksRepair" });
+    await platform.runToEnd(repairing);
+    expect(host.state.maybeMerged).toEqual(Option.some(REPAIR_HEAD));
+    expect(host.comments).toEqual([]);
+  });
+
+  test("a person's push on top of the repair gets a full check in its own task, and neither task merges", async () => {
+    const { host, platform, repairing } = repairingPullRequest();
+    await platform.runUntil(repairing, waitsOn(RETRY_LINE));
+    const started = platform.deliver("pull_request.synchronize", REPAIR_HEAD);
+    await platform.runOnce(started);
+    expect(started.at).toEqual({ end: "anotherTasksRepair" });
+
+    const personal = "5555555555555555555555555555555555555555";
+    host.push(personal, { ...host.treeOf(REPAIR_HEAD), "src/a.ts": "export const a = 42;\n" });
+    const pushed = platform.deliver("pull_request.synchronize", personal);
+
+    await platform.runToEnd(repairing);
+    expect(repairing.at).toEqual({ end: "escalated" });
+    expect(repairing.fields.invariantViolations).toEqual([
+      `the pull request's head is ${personal}, which this task didn't commit: the branch moved after repair commit ${REPAIR_HEAD}`,
+    ]);
+    await platform.runToEnd(pushed);
+    expect(pushed.at).toEqual({ end: "escalated" });
+    expect(pushed.fields.invariantViolations).toEqual(["unexpected non-dependency file(s) touched in Renovate PR: src/schema.ts, src/a.ts"]);
+    expect(host.mergesAsked).toEqual([]);
+    expect(host.comments).toHaveLength(2);
+  });
+
+  test("Renovate's rebase after the repair was checked gets a full check and merges, and the older task never merges a head it didn't check", async () => {
+    const { host, platform, repairing } = repairingPullRequest();
+    await platform.runUntil(repairing, (task) => waitsOn(INTO_RUN_CI)(task) && task.fields.repairCommits.length > 0);
+    const rebased = "6666666666666666666666666666666666666666";
+    host.push(rebased, CONSUMER_TREE);
+    const renovateTask = platform.deliver("pull_request.synchronize", rebased);
+
+    await platform.runToEnd(repairing);
+    expect(repairing.at).toEqual({ end: "escalated" });
+    await platform.runToEnd(renovateTask);
+    expect(renovateTask.at).toEqual({ end: "nothingToRelease" });
+    expect(host.mergesAsked).toEqual([REPAIR_HEAD, rebased]);
+    expect(host.state.maybeMerged).toEqual(Option.some(rebased));
+    expect(host.comments).toHaveLength(1);
+  });
+
+  test("a file a first repair changed and a second one put back no longer counts, so the task checks and merges the second", async () => {
+    const host = makePullRequestHost({
+      base: SOURCE_BASE_TREE,
+      firstHead: UPDATE_HEAD,
+      headTree: CONSUMER_TREE,
+      failsAt: [UPDATE_HEAD, Option.getOrThrow(Arr.head(COMMIT_IDS))],
+      lagging: false,
+    });
+    const putBack = planWriting([
+      { path: "src/a.ts", contents: Option.getOrThrow(Option.fromUndefinedOr(CONSUMER_TREE["src/a.ts"])) },
+      { path: "src/schema.ts", contents: "export const updated = true;\n" },
+    ]);
+    const platform = makePlatform({ host, agentOutputs: [appliedPlan("src/a.ts"), putBack] });
+    const repairing = platform.deliver("pull_request.opened", UPDATE_HEAD);
+    await platform.runToEnd(repairing);
+    expect(repairing.at).toEqual({ end: "nothingToRelease" });
+    expect(repairing.fields.repairCommits.map(({ commit }) => commit)).toEqual(COMMIT_IDS.slice(0, 2));
+    expect(repairing.fields.changedFiles).toEqual(["package.json", "bun.lock", "src/schema.ts"]);
+    expect(host.state.maybeMerged).toEqual(Option.some(Option.getOrThrow(Arr.get(COMMIT_IDS, 1))));
+    expect(host.comments).toEqual([]);
+  });
+
+  test("a repairing task that moves on between two searches is still seen, since the places are searched in the order it travels", async () => {
+    const recorded = baseInput({ headCommit: REPAIR_HEAD, repairCommits: [{ commit: REPAIR_HEAD, onHead: UPDATE_HEAD, recordedAt: 1 }] });
+    const searched: Array<Tasks.TasksAt> = [];
+    // The repairing task is in migrateConsumer when the first search is made. Right after it, it records its commit and
+    // waits in front of checkRetryBudget, so the search in migrateConsumer misses it and the next one finds it.
+    const tasks: Tasks.ITasks = {
+      find: function* (search) {
+        const at = Option.getOrThrow(search.maybeAt);
+        searched.push(at);
+        const place: Tasks.TasksAt = searched.length === 1 ? { step: "migrateConsumer" } : { inFrontOf: "checkRetryBudget" };
+        if (JSON.stringify(place) !== JSON.stringify(at)) return [];
+        const fields = encodeTaskFields(searched.length === 1 ? baseInput() : recorded);
+        return [
+          {
+            taskId: "task-1",
+            workflow: "dependencyUpdates",
+            fields,
+            files: [],
+            notes: [],
+            at: { line: "step.migrateConsumer.migrated>step.checkRetryBudget" },
+          },
+        ];
+      },
+    };
+    const exit = await runStepExit(
+      {
+        stepName: "evaluateDependencyChange",
+        fields: baseInput({ headCommit: REPAIR_HEAD }),
+        files: [],
+        notes: [],
+        resources: makeFakeResources(() => Option.getOrThrow(Option.none())).service,
+        fileStore: makeMemoryFileStore().service,
+        agentRunner: makeFakeAgentRunner([]).service,
+        fetch: fetchServing(new Uint8Array()).fetch,
+      },
+      { taskId: "task-2", tasks },
+    );
+    expect(Option.getOrThrow(Exit.getSuccess(exit)).endState).toBe("anotherTasksRepair");
+    expect(searched).toEqual([...REPAIRING_PLACES]);
+  });
+
+  test("a git host that doesn't show the repair commit yet is waited for, and past the wait the task escalates", async () => {
+    const shown = repairingPullRequest(true);
+    await shown.platform.runUntil(shown.repairing, waitsOn(RETRY_LINE));
+    expect(await shown.platform.runOnce(shown.repairing)).toMatchObject({ _tag: "Outage", outage: { service: "git-host" } });
+    expect(shown.repairing.at).toEqual({ line: RETRY_LINE });
+    shown.host.catchUp();
+    expect(await shown.platform.runOnce(shown.repairing)).toMatchObject({ _tag: "Ran", endState: "invariantSatisfied" });
+
+    const never = repairingPullRequest(true);
+    await never.platform.runUntil(never.repairing, waitsOn(RETRY_LINE));
+    never.repairing.fields = { ...never.repairing.fields, repairCommits: never.repairing.fields.repairCommits.map((repair) => ({ ...repair, recordedAt: 0 })) };
+    expect(await never.platform.runOnce(never.repairing)).toMatchObject({ _tag: "Ran", endState: "violatesInvariant" });
+    expect(never.host.mergesAsked).toEqual([]);
+  });
+
+  test("through the platform's worker, a task whose head another task's repair made ends quietly, its own task left out", async () => {
+    const completed: Array<Parameters<IWorkflowPlatformClient["complete"]>[0]> = [];
+    const failed: Array<Parameters<IWorkflowPlatformClient["fail"]>[0]> = [];
+    const repaired = baseInput({ headCommit: REPAIR_HEAD, repairCommits: [{ commit: REPAIR_HEAD, onHead: UPDATE_HEAD, recordedAt: 1 }] });
+    let maybeNext: Option.Option<TakenStep> = Option.some({
+      run: "run-2",
+      workflow: "dependencyUpdates",
+      step: "evaluateDependencyChange",
+      task: { id: "task-2", fields: encodeTaskFields(baseInput({ headCommit: REPAIR_HEAD })), files: [], notes: [] },
+      maybeLastFingerprint: Option.none(),
+      maybeModelResource: Option.none(),
+      maybeModelChoice: Option.none(),
+      maybeAffinityBranch: Option.none(),
+      maybeResources: Option.some({
+        pullRequests: { connection: "connection-1", provider: "git-host", type: "pullRequest", instance: "jive-sh/example-consumer/42" },
+      }),
+    });
+    const searches: Array<unknown> = [];
+    const noResourceCalls: IResourceCalls = {
+      call: function* (call) {
+        return yield* Effect.die(`no resource call is made, and ${call.module}.${call.function} was`);
+      },
+    };
+    const client: IWorkflowPlatformClient = {
+      budgets: function* () {
+        return Option.none();
+      },
+      takeNext: function* () {
+        const maybeTaken = maybeNext;
+        maybeNext = Option.none();
+        return maybeTaken;
+      },
+      complete: function* (report) {
+        completed.push(report);
+        return Option.none();
+      },
+      fail: function* (report) {
+        failed.push(report);
+      },
+      heartbeat: function* () {
+        return Option.none();
+      },
+      heartbeatTarget: () => Option.none(),
+      findTasks: function* (search) {
+        searches.push(search);
+        return [
+          {
+            taskId: "task-2",
+            workflow: "dependencyUpdates",
+            fields: encodeTaskFields(baseInput({ headCommit: REPAIR_HEAD })),
+            files: [],
+            notes: [],
+            at: { step: "evaluateDependencyChange" },
+          },
+          { taskId: "task-1", workflow: "dependencyUpdates", fields: encodeTaskFields(repaired), files: [], notes: [], at: { line: INTO_RUN_CI } },
+        ];
+      },
+      commentCalls: () => Option.none(),
+      resourceCalls: () => Option.some(noResourceCalls),
+    };
+    await Effect.runPromise(
+      pipe(
+        Effect.gen(() =>
+          workOnce({
+            ...WORKER_DEFAULTS,
+            worker: "test-worker",
+            workflows: [packageWorkflows.dependencyUpdates],
+            leaseMs: 60_000,
+            maybeSteps: Option.some([{ workflow: "dependencyUpdates", step: "evaluateDependencyChange" }]),
+          }),
+        ),
+        Effect.provideService(WorkflowPlatformClient, client),
+        Effect.provideService(FileStore.FileStore, makeMemoryFileStore().service),
+        Effect.provideService(AgentRunner.AgentRunner, makeFakeAgentRunner([]).service),
+      ),
+    );
+    const where = { repository: "jive-sh/example-consumer", pullRequestNumber: 42 };
+    expect(searches).toEqual(REPAIRING_PLACES.map((at) => expect.objectContaining({ workflow: "dependencyUpdates", in: "dependencyUpdates", where, at })));
+    expect(failed).toEqual([]);
+    expect(completed).toEqual([expect.objectContaining({ endState: "anotherTasksRepair" })]);
   });
 });
 

@@ -11,12 +11,14 @@ export {
   dependencyUpdateTask,
   MergeMethod,
   ReleaseCheck,
+  RepairCommit,
+  RepairedSourceFile,
   RepositoryPolicy,
   UpdateType,
   type DependencyUpdateEncoded,
   type DependencyUpdateFields,
 } from "./task";
-export { dependencyUpdates, modelGroups, resources } from "./dependency-updates";
+export { DEPENDENCY_UPDATES_WORKFLOW, dependencyUpdates, modelGroups, resources } from "./dependency-updates";
 export {
   DEFAULT_DEPENDENCY_BRANCH_PREFIXES,
   DEFAULT_PULL_REQUEST_EVENT_MAPPER_CONFIG,

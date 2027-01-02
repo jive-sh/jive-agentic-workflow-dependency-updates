@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Dependency updates workflow: Renovate opens a PR, invariants are checked on what its dependency files change before
-     CI runs, CI that proves nothing (every check skipped or neutral, a required check not succeeded) escalates, CI failures invoke the
+     CI runs, and again, on the whole pull request, after each commit of the migration agent (a task whose head is another task's repair
+     commit ends quietly), CI that proves nothing (every check skipped or neutral, a required check not succeeded) escalates, CI failures invoke the
      consumer migration agent and route through an explicit task-data Retry budget available? step/decision (with no
      hardcoded platform retry limits), passing PRs merge under repository policy (escalating cleanly on conflict or
      policy refusal), verify the release, and track downstream adoption. A step whose call the organization or a
@@ -20,8 +21,13 @@
       <bpmn:messageEventDefinition messageRef="renovatePullRequestMessage" />
     </bpmn:startEvent>
 
-    <bpmn:serviceTask id="evaluateDependencyChange" name="Evaluate dependency change" jive:kind="code" jive:export="evaluateDependencyChange">
+    <bpmn:exclusiveGateway id="evaluateJoin">
       <bpmn:incoming>toEvaluateDependencyChange</bpmn:incoming>
+      <bpmn:incoming>retryAvailable</bpmn:incoming>
+      <bpmn:outgoing>toEvaluateDependencyChangeStep</bpmn:outgoing>
+    </bpmn:exclusiveGateway>
+    <bpmn:serviceTask id="evaluateDependencyChange" name="Evaluate dependency change" jive:kind="code" jive:export="evaluateDependencyChange">
+      <bpmn:incoming>toEvaluateDependencyChangeStep</bpmn:incoming>
       <bpmn:outgoing>fromEvaluateDependencyChange</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:exclusiveGateway id="violatesInvariant" name="Violates invariant?" jive:ends="evaluateDependencyChange">
@@ -29,15 +35,11 @@
       <bpmn:outgoing>invariantViolated</bpmn:outgoing>
       <bpmn:outgoing>invariantSatisfied</bpmn:outgoing>
       <bpmn:outgoing>evaluationRefused</bpmn:outgoing>
+      <bpmn:outgoing>anotherTasksRepair</bpmn:outgoing>
     </bpmn:exclusiveGateway>
 
-    <bpmn:exclusiveGateway id="runCiJoin">
-      <bpmn:incoming>invariantSatisfied</bpmn:incoming>
-      <bpmn:incoming>retryAvailable</bpmn:incoming>
-      <bpmn:outgoing>toRunCi</bpmn:outgoing>
-    </bpmn:exclusiveGateway>
     <bpmn:serviceTask id="runCi" name="Run CI" jive:kind="code" jive:export="runCi">
-      <bpmn:incoming>toRunCi</bpmn:incoming>
+      <bpmn:incoming>invariantSatisfied</bpmn:incoming>
       <bpmn:outgoing>fromRunCi</bpmn:outgoing>
     </bpmn:serviceTask>
     <bpmn:exclusiveGateway id="ciPassed" name="Passed?" jive:ends="runCi">
@@ -153,14 +155,19 @@
       <bpmn:documentation>The release is proven, but whether consumers took it can't be known: no list of consumers, a consumer that can't be reached, or one with no evidence either way.</bpmn:documentation>
       <bpmn:incoming>adoptionUnknown</bpmn:incoming>
     </bpmn:endEvent>
+    <bpmn:endEvent id="endAnotherTasksRepair" name="another task's repair" jive:end="anotherTasksRepair">
+      <bpmn:documentation>The head that started this task is a repair commit another task of this workflow made on the pull request. That task checks and merges it, so this one ends with no check and no comment.</bpmn:documentation>
+      <bpmn:incoming>anotherTasksRepair</bpmn:incoming>
+    </bpmn:endEvent>
 
-    <bpmn:sequenceFlow id="toEvaluateDependencyChange" sourceRef="renovateOpensPr" targetRef="evaluateDependencyChange" />
+    <bpmn:sequenceFlow id="toEvaluateDependencyChange" sourceRef="renovateOpensPr" targetRef="evaluateJoin" />
+    <bpmn:sequenceFlow id="toEvaluateDependencyChangeStep" sourceRef="evaluateJoin" targetRef="evaluateDependencyChange" />
     <bpmn:sequenceFlow id="fromEvaluateDependencyChange" sourceRef="evaluateDependencyChange" targetRef="violatesInvariant" />
     <bpmn:sequenceFlow id="invariantViolated" name="violatesInvariant" sourceRef="violatesInvariant" targetRef="escalateJoin" jive:guard="Yes" />
-    <bpmn:sequenceFlow id="invariantSatisfied" name="invariantSatisfied" sourceRef="violatesInvariant" targetRef="runCiJoin" jive:guard="No" />
+    <bpmn:sequenceFlow id="invariantSatisfied" name="invariantSatisfied" sourceRef="violatesInvariant" targetRef="runCi" jive:guard="No" />
     <bpmn:sequenceFlow id="evaluationRefused" name="refused" sourceRef="violatesInvariant" targetRef="escalateJoin" jive:guard="Refused" />
+    <bpmn:sequenceFlow id="anotherTasksRepair" name="anotherTasksRepair" sourceRef="violatesInvariant" targetRef="endAnotherTasksRepair" jive:guard="Another task's repair commit" />
 
-    <bpmn:sequenceFlow id="toRunCi" sourceRef="runCiJoin" targetRef="runCi" />
     <bpmn:sequenceFlow id="fromRunCi" sourceRef="runCi" targetRef="ciPassed" />
     <bpmn:sequenceFlow id="ciSucceeded" name="passed" sourceRef="ciPassed" targetRef="mergeUnderPolicy" jive:guard="Yes" />
     <bpmn:sequenceFlow id="ciFailed" name="failed" sourceRef="ciPassed" targetRef="migrateConsumer" jive:guard="No" />
@@ -171,7 +178,7 @@
     <bpmn:sequenceFlow id="toCheckRetryBudget" name="migrated" sourceRef="migrationOutcome" targetRef="checkRetryBudget" jive:guard="Migration attempt recorded" />
     <bpmn:sequenceFlow id="migrationRefused" name="refused" sourceRef="migrationOutcome" targetRef="escalateJoin" jive:guard="Refused" />
     <bpmn:sequenceFlow id="fromCheckRetryBudget" sourceRef="checkRetryBudget" targetRef="retryBudgetAvailable" />
-    <bpmn:sequenceFlow id="retryAvailable" name="available" sourceRef="retryBudgetAvailable" targetRef="runCiJoin" jive:guard="Yes" />
+    <bpmn:sequenceFlow id="retryAvailable" name="available" sourceRef="retryBudgetAvailable" targetRef="evaluateJoin" jive:guard="Yes" />
     <bpmn:sequenceFlow id="retryExhausted" name="exhausted" sourceRef="retryBudgetAvailable" targetRef="escalateJoin" jive:guard="No" />
 
     <bpmn:sequenceFlow id="toExplainAndEscalate" sourceRef="escalateJoin" targetRef="explainAndEscalate" />

@@ -8,13 +8,14 @@ Jive agentic workflow package implementing automated Renovate dependency update 
 2. **Evaluate dependency change** (`code`): reads what the pull request really changes in its dependency files, then checks every changed package and the pull request itself ([What an update changes](#what-an-update-changes)). The title decides nothing. Major version bumps are intentionally allowed to flow into CI and `migrateConsumer`.
    - **Violates invariant? -> Yes** -> **Explain and escalate to Alex** -> `escalated`
    - **Violates invariant? -> No** -> **Run CI**
+   - **Violates invariant? -> Another task's repair commit** -> `anotherTasksRepair`, with no check and no comment ([After a repair](#after-a-repair))
 3. **Run CI** (`code` on `machines` compute worker): polls `repositories.checkRuns` on a bounded schedule until newly pushed or in-progress checks settle, increments explicit `ciRuns`, and routes `passed`, `failed` or `untested` ([What counts as tested](#what-counts-as-tested)).
    - **Passed? -> Yes** -> **Merge under repository policy** -> **Verify release** -> **Track downstream adoption**, each ending only where it has proof ([Release and adoption](#release-and-adoption))
    - **Passed? -> No** -> **Agent migrates consumer**
    - **Passed? -> Nothing proved it works** -> **Explain and escalate to Alex** -> `escalated`
 4. **Agent migrates consumer** (`agent`, model group `migrating`): when `migrationAttempts < retryBudget`, downloads the repository's tree at the exact `headCommit` CI failed on, runs the consumer migration agent on it, and commits its fixes via `repositories.commitSource`, updating `headCommit` and incrementing `migrationAttempts` ([The consumer's source](#the-consumers-source)).
 5. **Check retry budget** (`code`): explicit BPMN step/decision (`Retry budget available?`) reading task fields `migrationAttempts`, `ciRuns`, and `retryBudget` — **no platform `maybeLimit` on lines and no `maybeRetries` on steps**.
-   - **Yes** -> loops back to **Run CI**
+   - **Yes** -> loops back to **Evaluate dependency change**, which checks the whole pull request again before CI runs again ([After a repair](#after-a-repair))
    - **No** -> **Explain and escalate to Alex** -> `escalated`
 
 ## What an update changes
@@ -75,6 +76,49 @@ A package from any other registry names the address it downloads from. That addr
 
 The pull request's labels, its author and its non-dependency files are checked as before. `evaluation.json` lists
 every change (up to 1,000) and every violation. The task's fields keep up to 50 violations and 200 changed files.
+
+## After a repair
+
+When CI fails, the migration agent may commit a fix to the pull request, and that fix may change dependency files too.
+So the pull request is checked twice more, by the same rules as above:
+
+1. **Before the commit is made.** `migrateConsumer` reads the pull request's files and checks the whole pull request as
+   the fix would leave it, from its base to the result. A fix that breaks a rule is never committed, so a package the
+   rules refuse never reaches the branch or its CI. The task escalates with the reasons, and `migration.json` lists them.
+2. **After the commit lands.** **Check retry budget** sends the task back to **Evaluate dependency change**, not straight to
+   **Run CI**. It reads the pull request again at its head and checks every package change of the whole pull request.
+
+The rules don't bend for a fix. A direct dependency added or removed, a change to `scripts` or to any other field of
+`package.json`, a blocked package or another registry all escalate, whatever the reason: a person decides.
+
+**What counts as the workflow's own.** The only files that may change besides dependency files are the ones the task's
+own commits wrote. The task records each commit it made (`repairCommits`, with the head it was made on) and the SHA-256
+of what it wrote at each path (`repairedSourceFiles`, or that it deleted the path). A path passes only while the head
+holds exactly those bytes. After a repair, the task goes on only from its own last commit: any other head escalates,
+because someone else pushed. So a push on top of a repair, or one that landed in between, never passes as the workflow's
+own. A commit whose answer was lost counts as the task's own only when the head's whole tree is exactly the tree it read
+plus its changes (see [Answers lost to an outage](#answers-lost-to-an-outage)). The record stays under 32 KiB. A fix that
+would go past it is never committed.
+
+**The git host is slow to show a commit.** Just after a commit, the host may still show the head before it. The check
+then waits: it fails as `OutsideServiceUnavailable` from "git-host" and looks again every 15 seconds. That uses no try.
+After 10 minutes, the head counts as moved, and the task escalates.
+
+**The commit's own event.** The fix's commit makes the git host send `pull_request.synchronize`, and the platform starts
+a task for every such event. That task first looks for the pull request's tasks where a repairing task can be: in front
+of and in **Agent migrates consumer**, **Check retry budget**, **Evaluate dependency change** and **Run CI**. It searches
+each place on its own (`Tasks.find` by repository, pull request number and place), so it reads only the few tasks there,
+never every task the workflow had. It searches them in the order a task travels, so a task that moves on between two
+searches is still found at the next place. If another task's `repairCommits` holds its head, it ends
+`anotherTasksRepair` at once, with no check and no comment: the task that made the commit checks it, runs CI on it and
+merges it. The event can come before the repairing task has recorded its commit. So while another task of the pull
+request is in **Agent migrates consumer**, or waits in front of it after an outage, the new task waits: it fails as
+`OutsideServiceUnavailable` and looks again every 60 seconds, since the agent can take many minutes. An event that comes
+after the repairing task has left those places gets a full check, as any push does.
+
+**Pushes by anyone else.** A push by a person or by Renovate starts a task that no other task made, so it gets the full
+check. It doesn't allow the files of another task's fix: only a task's own commits count as its own. The older task
+never merges a head it didn't check: it merges only at the head its CI run tested, and escalates otherwise, as before.
 
 ## What counts as tested
 
@@ -137,7 +181,7 @@ platform line limit or step retries.
 | Resource | Provider | Type | Permissions | Notes |
 | --- | --- | --- | --- | --- |
 | `repository` | `git-host` | `repository` | `read`, `write-source` | Uses `gitHostClient`: `get`, `checkRuns`, `archiveLink` (the consumer's tree for the migration agent, and the dependency files for **Evaluate dependency change**), `commitSource` and typed events `pull_request.opened`, `pull_request.synchronize` (`jive-resource-provider-git-host@0.6.0`) |
-| `pullRequests` | `git-host` | `pullRequest` | `read`, `write-source`, `comment`, `merge` | Uses `gitHostPullRequestClient`: `get`, `files`, `comment`, `merge`, plus `pullRequests.list` (`jive-resource-provider-git-host@0.6.0`) |
+| `pullRequests` | `git-host` | `pullRequest` | `read`, `write-source`, `comment`, `merge` | Uses `gitHostPullRequestClient`: `get`, `files` (also before each migration commit), `comment`, `merge`, plus `pullRequests.list` (`jive-resource-provider-git-host@0.6.0`) |
 | `packageRegistry` | `package-registry` | `package` | `publish` | Uses `packages.get` (`jive-resource-provider-package-registry@0.3.0`) |
 | `machines` | `compute` | `worker` | `run` | Dedicated worker pool for `runCi` |
 | `migrator1`, `migrator2` | `agentic` | `generative-inference` | `generate` | Bound via `modelGroups.migrating` |
@@ -191,7 +235,8 @@ A call can land even though its answer never came back, so the steps that change
 
 - **A migration commit.** After an outage on `repositories.commitSource`, or a `conflict` answer, the step reads the pull
   request's head. A head whose whole tree is the tree this run read with exactly this commit's changes is this commit: the
-  step goes on as committed and counts the attempt once. A head still at the tested commit after an outage means nothing
+  step goes on as committed, records it as the task's own, and counts the attempt once. When an earlier run's commit landed
+  and its answer was lost with the run, the next run finds that head the same way. A head still at the tested commit after an outage means nothing
   landed (the outage stands, no try). Any other head escalates. The git host's answers give no commit's parent or message,
   so the tree is what is compared, and only within the run that knows what it meant to write.
 - **A merge.** The pull request already merged at the head CI tested counts as merged, both before merging and after an
